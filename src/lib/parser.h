@@ -21,6 +21,11 @@
  * Saves us another stopping condition in main loop. */
 #define RDB_STATUS_ENDED 999
 
+/* parser internal status value. Not exposed at to the caller. Returned (via
+ * aggregator) by a raw parsing-element that must be abandoned, since the key was
+ * handed over from RAW to DATA level in the middle of it. Handled by main loop. */
+#define RDB_STATUS_REHANDLE 998
+
 #define RAW_AGG_FIRST_STATIC_BUFF_LEN (1024*32)
 
 #define RDB_OPCODE_MAX 255
@@ -393,6 +398,13 @@ typedef struct AppCallbackCtx {
     int numBulks;  /* reset to 0 after each HANDLERS_CB */
 } AppCallbackCtx;
 
+/* Registered by RDB_setRawKeyRehandle() */
+typedef struct RehandleNotifier {
+    RdbRehandleKeyCb cb;
+    void *userData;
+    struct RehandleNotifier *next;
+} RehandleNotifier;
+
 typedef struct RawContext {
 
     /* aggType - The parser encounters difficulty determining the size of
@@ -410,6 +422,14 @@ typedef struct RawContext {
         AGG_TYPE_ENTIRE_DATA,
         AGG_TYPE_PARTIALLY
     } aggType;
+
+    /* Offset in aggregated bytes where the value starts (right after the type byte) */
+    size_t valueOffset;
+    int rehandled;      /* Key was handed over to DATA level. RAW flow of key is over */
+    size_t rehandleSize;  /* Raw size above which the callbacks of RDB_setRawKeyRehandle() are called for
+                         * the key. SIZE_MAX if none, or already called */
+    int rewritten;      /* Aggregated bytes are not verbatim copy of read bytes (hash-template) */
+    size_t bytesReadAtValue; /* p->bytesRead when value started. To verify aggregation is verbatim */
 
     char staticBulk[RAW_AGG_FIRST_STATIC_BUFF_LEN];
     BulkInfo *bulkArray;  /* exp-growth */
@@ -480,8 +500,25 @@ struct RdbParser {
         size_t size;
     } parsebuffCtx;
 
-    /* points to: readRdbFromBuff / readRdbFromReader / readRdbWaitMoreDataDbg */
+    /* points to: readRdbFromBuff / readRdbFromReader / readRdbWaitMoreDataDbg
+     * (or readRdbRehandle while replaying aggregated bytes. See rehandleKeyRawToData) */
     ReadRdbFunc readRdbFunc;
+
+    /* Re-handle at DATA level a key that exceeds maxRawSize (See RDB_setRawKeyRehandle) */
+    struct {
+        int enabled;                 /* RDB_setRawKeyRehandle() was called */
+        RehandleNotifier *notifiers; /* callbacks of RDB_setRawKeyRehandle() */
+        int dispatching;             /* rehandleKeyRawToData() is dispatching a key to DATA level */
+
+        /* Replay of already-read bytes (aggregated raw bytes of the key) ahead of the
+         * reader. Reads from rawCtx.bulkArray. */
+        struct {
+            ReadRdbFunc origFunc; /* non-NULL while active */
+            int seg;              /* current bulk in rawCtx.bulkArray */
+            size_t off;           /* offset in current bulk */
+            size_t remaining;     /* bytes left to replay */
+        } reader;
+    } rehandle;
 
     /*** pause interval ***/
     /* pauseInterval - At least number of bytes to process before pausing. App can configure
@@ -603,6 +640,8 @@ void parserRawInit(RdbParser *p);
 void parserRawRelease(RdbParser *p);
 RdbStatus newRawKey(RdbParser *p);
 void clearKeyMetaFromAgg(RdbParser *p);
+RdbStatus rehandleKeyRawToData(RdbParser *p);   /* switch current key from RAW to DATA level */
+void rehandleReplayDone(RdbParser *p);    /* replay is over. Release aggregated bulks */
 
 /*** Common Parsing Elements ***/
 RdbStatus elementNewKey(RdbParser *p);

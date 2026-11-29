@@ -37,6 +37,7 @@ typedef enum {
     /* rdb2resp errors */
     RDBX_ERR_STREAM_DUPLICATE_PEL,
     RDBX_ERR_STREAM_INTEG_CHECK,
+    RDBX_ERR_RESP_RESTORE_TOO_LARGE,
 
     /* resp writer/loader */
     RDBX_ERR_RESP_WRITE,
@@ -52,7 +53,7 @@ typedef enum {
     RDBX_ERR_RESP2REDIS_MAX_RETRIES,
     RDBX_ERR_RESP2REDIS_SET_TIMEOUT,
     RDBX_ERR_RESP2REDIS_AUTH_FAILED,
-    RDBX_ERR_RESP_BITMAP_TOO_LARGE,  /* exceeds RdbxToRespConf.maxBitmapSize (target older than 8.12) */
+    RDBX_ERR_RESP_BITMAP_TOO_LARGE,  /* bitmap as plain string exceeds RdbxToRespConf.maxBitmapSize */
 
     /* SSL/TLS errors. Explicit base, so adding codes above won't shift these */
     RDBX_ERR_SSL_INIT_FAILED = _RDB_ERR_EXTENSION_FIRST + 0x100,
@@ -172,7 +173,18 @@ typedef struct RdbxToRespConf {
 
     /* If supportRestore, then data-types will be translated to RESTORE with
      * raw data instead of data-types commands. This is a performance optimization
-     * that requires to be version aligned. */
+     * that requires to be version aligned.
+     *
+     * Redis rejects a RESTORE payload above its `proto-max-bulk-len` (default 512MB).
+     * To avoid it, set that limit by RDB_setMaxRawSize() (the handler lowers it by the
+     * 10 bytes of version & CRC that RESTORE adds). A key that exceeds it is emitted
+     * with data-type commands instead, if possible, as soon as it exceeds and without
+     * reading it entirely. Such key gets the semantics of commands: LRU/LFU are not
+     * conveyed, and an existing key is not rejected (BUSYKEY) unless 'delKeyBeforeWrite'
+     * is set. A Roaring bitmap becomes a plain string (up to 'maxBitmapSize'). Module
+     * keys, keys with attached key-metadata and strings cannot be split to commands, so
+     * parsing fails with RDBX_ERR_RESP_RESTORE_TOO_LARGE before anything is written for
+     * that key. */
     int supportRestore;
 
     /* dstRedisVersion - Helps the parser to determine which commands and flags

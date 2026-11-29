@@ -38,6 +38,7 @@ static inline void aggFlushBulks(RdbParser *p);
 static inline void aggAllocFirstBulk(RdbParser *p);
 static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq);
 static RdbStatus aggUpdateWritten(RdbParser *p, size_t bytesWritten);
+static RdbStatus rehandleNotify(RdbParser *p, size_t size);
 void printAggAraryDbg(RdbParser *p);
 
 static int ziplistValidateIntegrityCb(unsigned char* str, size_t size, RdbParser *p);
@@ -61,6 +62,12 @@ void parserRawInit(RdbParser *p) {
 
 void parserRawRelease(RdbParser *p) {
     RawContext *ctx = &p->rawCtx;
+
+    while (p->rehandle.notifiers) {
+        RehandleNotifier *next = p->rehandle.notifiers->next;
+        RDB_free(p, p->rehandle.notifiers);
+        p->rehandle.notifiers = next;
+    }
 
     if (!(ctx->bulkArray))
         return;
@@ -126,6 +133,13 @@ RdbStatus newRawKey(RdbParser *p) {
         p->rawCtx.at[0] = p->currOpcode;
         IF_NOT_OK_RETURN(aggUpdateWritten(p, 1));
     }
+    /* value starts right after the type byte (and after optional key-metadata) */
+    p->rawCtx.valueOffset = p->rawCtx.totalSize;
+    p->rawCtx.rehandled = 0;
+    p->rawCtx.rewritten = 0;
+    p->rawCtx.bytesReadAtValue = p->bytesRead;
+    /* Re-arm the size notification, which fires once per key */
+    p->rawCtx.rehandleSize = p->rehandle.enabled ? p->maxRawSize : SIZE_MAX;
     return RDB_STATUS_OK;
 }
 
@@ -140,6 +154,11 @@ RdbStatus elementRawEndKey(RdbParser *p) {
     /*** ENTER SAFE STATE (no rdb read) ***/
 
     IF_NOT_OK_RETURN(cbHandleEnd(p));
+
+    /* If a handler asked to re-handle the key at DATA level, the parser already
+     * moved on to the DATA-level parsing-element of the key's value. */
+    if (unlikely(p->rawCtx.rehandled))
+        return RDB_STATUS_OK;
 
     /* now call base implementation of end-key handling */
     return elementEndKey(p);
@@ -334,6 +353,12 @@ RdbStatus elementRawString(RdbParser *p) {
             }
 
             /*** ENTER SAFE STATE ***/
+
+            /* A string key is not aggregated, its size is known ahead. If it exceeds the
+             * max size, notify (see RDB_setRawKeyRehandle). It cannot be re-handled. */
+            if (unlikely(rawCtx->aggType == AGG_TYPE_UNINIT &&
+                         rawCtx->totalSize + headerlen + strCtx->len > rawCtx->rehandleSize))
+                IF_NOT_OK_RETURN(rehandleNotify(p, rawCtx->totalSize + headerlen + strCtx->len));
 
             IF_NOT_OK_RETURN(cbHandleBegin(p, 1 + headerlen + strCtx->len)); /*  type + hdr + string  */
 
@@ -1794,6 +1819,10 @@ static inline RdbStatus cbHandleFrag(RdbParser *p, BulkInfo *binfo) {
     return RDB_STATUS_OK;
 }
 
+void rehandleReplayDone(RdbParser *p) {
+    aggFlushBulks(p);
+}
+
 static inline RdbStatus cbHandleBegin(RdbParser *p, size_t size) {
 
     /* if aggType already initialized, then it is sub-element call. Ignore. */
@@ -1832,8 +1861,18 @@ static inline RdbStatus cbHandleEnd(RdbParser *p) {
                              bulkName->ref,
                              ma->moduleid&1023,
                              ma->when, ctx->totalSize);
-        } else
+        } else {
+            /* Key exceeded the max size but was not handed over yet (aggregation was not
+             * verbatim). Hand it over now, replaying the entire aggregated value to DATA level */
+            if (unlikely(ctx->totalSize > ctx->rehandleSize)) {
+                RdbStatus st = rehandleNotify(p, ctx->totalSize);
+                if (st == RDB_STATUS_REHANDLE)
+                    return rehandleKeyRawToData(p);
+                if (st != RDB_STATUS_OK)
+                    return st;
+            }
             CALL_HANDLERS_CB(p, NOP, RDB_LEVEL_RAW, rdbRaw.handleBegin, ctx->totalSize);
+        }
     }
 
     /* report entire/leftover to cb handlers */
@@ -1921,6 +1960,7 @@ static RdbStatus singleStringTypeHandling(RdbParser *p,
 static RdbStatus aggWriteLen(RdbParser *p, uint64_t len) {
     unsigned char buf[9];
     int n;
+    p->rawCtx.rewritten = 1; /* re-encoded. Aggregated bytes are no longer a copy of the bytes read */
     if (len < (1 << 6)) {
         buf[0] = (RDB_6BITLEN << 6) | (len & 0xFF);
         n = 1;
@@ -1957,6 +1997,7 @@ static RdbStatus aggWriteRawString(RdbParser *p, const unsigned char *s, size_t 
  * matches the source REF form (LP_REF->LP, ARRAY_REF->ARRAY) so the destination
  * keeps the same memory encoding. */
 static RdbStatus aggWriteTmplHeader(RdbParser *p, HashTemplate *t, int selfContainedType) {
+    p->rawCtx.rewritten = 1; /* aggregated bytes are no longer a copy of the bytes read */
     p->rawCtx.at[-1] = (char) selfContainedType; /* was the *_REF type byte */
     IF_NOT_OK_RETURN(cbHandleBegin(p, DATA_SIZE_UNKNOWN_AHEAD));
     IF_NOT_OK_RETURN(aggWriteLen(p, 1));                /* fields_fmt = FIELDS_RAW */
@@ -1966,12 +2007,59 @@ static RdbStatus aggWriteTmplHeader(RdbParser *p, HashTemplate *t, int selfConta
     return RDB_STATUS_OK;
 }
 
+/* The aggregated raw size of a key exceeded RDB_setMaxRawSize() and RDB_setRawKeyRehandle()
+ * was called. Call the callbacks (once per key), and tell them whether the key can be
+ * re-handled at DATA level. If it can, return RDB_STATUS_REHANDLE (the aggregated bytes
+ * are replayed there, see rehandleKeyRawToData()). Otherwise the callbacks decide whether to
+ * fail the key. Without callbacks it fails. */
+static RdbStatus rehandleNotify(RdbParser *p, size_t size) {
+    RawContext *ctx = &p->rawCtx;
+
+    /* Not for: module keys (cannot be parsed at DATA level), strings (nothing to gain,
+     * a command sends it whole as well), key-metadata (RDB v13+) aggregated ahead of the
+     * type byte (is not conveyed to DATA level, don't silently drop it), no DATA handlers */
+    int canRehandle = (p->currOpcode != RDB_TYPE_MODULE_2) && (p->currOpcode != RDB_TYPE_STRING) &&
+                      (p->numHandlers[RDB_LEVEL_DATA] != 0) && (ctx->valueOffset <= 1);
+
+    ctx->rehandleSize = SIZE_MAX;
+    for (RehandleNotifier *n = p->rehandle.notifiers; n ; n = n->next) {
+        RdbRes res = n->cb(p, n->userData, size, canRehandle);
+        if (unlikely(res != RDB_OK && res != RDB_OK_DONT_PROPAGATE)) {
+            p->errorCode = res;
+            return RDB_STATUS_ERROR;
+        }
+    }
+
+    if (canRehandle)
+        return RDB_STATUS_REHANDLE;
+
+    if (p->rehandle.notifiers == NULL) {
+        RDB_reportError(p, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY, "Maximum raw length exceeded for key (len=%zu)",
+                        size);
+        return RDB_STATUS_ERROR;
+    }
+    return RDB_STATUS_OK;
+}
+
 static RdbStatus aggUpdateWritten(RdbParser *p, size_t bytesWritten) {
     RawContext *ctx = &p->rawCtx;
 
     p->rawCtx.at += bytesWritten;
     p->rawCtx.totalSize += bytesWritten;
     ctx->bulkArray[ctx->curBulkIndex].written += bytesWritten;
+
+    /* Key (not entirely read) passed the max size. Notify, and if it is handed over then
+     * abandon the current RAW parsing element (RDB_STATUS_REHANDLE is propagated to main
+     * loop, that moves the key to DATA level, reading the rest of it directly from the
+     * reader). Called at a safe state. Replay is possible only if aggregated bytes are
+     * exactly the bytes that were read since the value started. Otherwise postpone the
+     * decision to handleBegin. */
+    if (unlikely(ctx->totalSize > ctx->rehandleSize) && (ctx->aggType == AGG_TYPE_ENTIRE_DATA)) {
+        if (ctx->rewritten ||
+            (p->bytesRead - ctx->bytesReadAtValue) != (ctx->totalSize - ctx->valueOffset))
+            return RDB_STATUS_OK;
+        return rehandleNotify(p, ctx->totalSize);
+    }
 
     /* if filled-up at least first buffer, only then it worth to forward */
     if (unlikely(ctx->curBulkIndex > 0)) {
@@ -1993,7 +2081,10 @@ static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq) {
     BulkInfo *currBuff = ctx->bulkArray + ctx->curBulkIndex;
     size_t freeRoomLeft = currBuff->len - currBuff->written;
 
-    if (unlikely(p->maxRawSize < ctx->totalSize + numBytesRq)) {
+    /* If RDB_setRawKeyRehandle() was called, then a key isn't failed here. Once it exceeds
+     * the max size it is re-handled or failed by rehandleNotify() */
+    if (unlikely(p->maxRawSize < ctx->totalSize + numBytesRq) &&
+        !(p->rehandle.enabled && p->currOpcode != RDB_OPCODE_MODULE_AUX)) {
         RDB_reportError(p, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY, "Maximum raw length exceeded for key (len=%zu)",
                         ctx->totalSize + numBytesRq);
         return RDB_STATUS_ERROR;
@@ -2021,6 +2112,7 @@ static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq) {
 static inline void aggReset(RdbParser *p) {
     aggAllocFirstBulk(p);
     p->rawCtx.aggType = AGG_TYPE_UNINIT;
+    p->rawCtx.rehandleSize = SIZE_MAX;
 }
 
 static inline void aggFlushBulks(RdbParser *p) {
