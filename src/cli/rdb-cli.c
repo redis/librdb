@@ -18,7 +18,6 @@
 
 FILE* logfile = NULL;
 #define LOG_FILE_PATH_DEF "./rdb-cli.log"
-#define MAX_RESTORE_SIZE_DEF (512LL * 1024 * 1024) /* Redis proto-max-bulk-len */
 
 /* common options to all FORMATTERS */
 typedef struct Options {
@@ -194,7 +193,7 @@ static void printUsage(int shortUsage) {
 
     printf("FORMAT_OPTIONS ('redis'|'resp'):\n");
     printf("\t-r, --support-restore         Use the RESTORE command when possible\n");
-    printf("\t    --max-restore-size <BYTES> Max RESTORE payload per key (default: 536870912 = 512MB, 0 = no limit).\n");
+    printf("\t    --max-restore-size <BYTES> Max RESTORE payload per key (default: 0 = no limit).\n");
     printf("\t                              Redis rejects bulks above proto-max-bulk-len. A larger key is translated\n");
     printf("\t                              to data-type commands instead if possible. Otherwise fail.\n");
     printf("\t-d, --del-before-write        Delete each key before writing. Relevant for non-empty db\n");
@@ -291,7 +290,7 @@ static RdbRes formatRedis(RdbParser *parser, int argc, char **argv) {
     const char *output = NULL;
     RdbxRedisAuth auth = {0};
     RdbxToRespConf conf = { 0 };
-    long long maxRestoreSize = MAX_RESTORE_SIZE_DEF; /* 0 = no limit */
+    long long maxRestoreSize = 0; /* 0 = no limit */
     int commandEnum=0, startCmdNum=0, pipeDepthVal=0, port = 6379;
     RdbxRespToRedisLoader *respToRedis;
     RdbxToResp *rdbToResp, *rdbToResp2;
@@ -455,7 +454,7 @@ static RdbRes formatResp(RdbParser *parser, int argc, char **argv) {
     int commandEnum = 0,  startCmdNum=0;
 
     RdbxToRespConf conf = { 0 };
-    long long maxRestoreSize = MAX_RESTORE_SIZE_DEF; /* 0 = no limit */
+    long long maxRestoreSize = 0; /* 0 = no limit */
 
     /* parse specific command options */
     for (int at = 1; at < argc; ++at) {

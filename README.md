@@ -243,7 +243,7 @@ destruction, or when newer block replacing old one.
     
     FORMAT_OPTIONS ('redis'|'resp'):
             -r, --support-restore         Use the RESTORE command when possible
-            --max-restore-size <BYTES>    Max RESTORE payload per key (default: 536870912 = 512MB, 0 = no limit).
+            --max-restore-size <BYTES>    Max RESTORE payload per key (default: 0 = no limit).
                                           Redis rejects bulks above proto-max-bulk-len. A larger key is translated
                                           to data-type commands instead if possible. Otherwise fail.
             -d, --del-before-write        Delete each key before writing. Relevant for non-empty db
