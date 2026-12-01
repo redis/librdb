@@ -665,6 +665,350 @@ static void test_r2r_hash_template_compact_backlen_v15(void **state) {
 }
 
 /*************************** group_rdb_to_resp *******************************/
+/* Count the keys that fell back to commands: the RESP handler logs a warning ("payload size
+ * (at least N bytes) exceeds the limit ...") for each one it gets from the parser. */
+static int numFallback = 0;
+static void countFallbackLogger(RdbLogLevel l, const char *msg) {
+    UNUSED(l);
+    if (strstr(msg, "payload size (at least")) ++numFallback;
+}
+
+/* Run RDB -> RESP file. Returns parser status. Caller deletes the parser.
+ * fromBuff: parse from a buffer fed one byte at a time (RDB_parseBuff), instead of a reader */
+static RdbStatus runToResp(const char *rdbfilename, RdbxToRespConf *conf, size_t limit, const char *outfile,
+                           int fromBuff, RdbParser **pOut) {
+    char rdbfile[1024];
+    RdbStatus status;
+    RdbxToResp *rdbToResp;
+    size_t bufLen = 0;
+    unsigned char *buffer = NULL;
+
+    if (strncmp(rdbfilename, "./", 2) == 0)
+        snprintf(rdbfile, sizeof(rdbfile), "%s", rdbfilename);
+    else
+        snprintf(rdbfile, sizeof(rdbfile), "./test/dumps/%s", rdbfilename);
+    RdbParser *p = RDB_createParserRdb(NULL);
+    RDB_setLogger(p, countFallbackLogger);
+    RDB_setLogLevel(p, RDB_LOG_WRN);
+    if (limit) RDB_setMaxRawSize(p, limit); /* Max RESTORE payload */
+    if (fromBuff)
+        buffer = (unsigned char *) readFile(rdbfile, &bufLen, NULL);
+    else
+        assert_non_null(RDBX_createReaderFile(p, rdbfile));
+    assert_non_null(rdbToResp = RDBX_createHandlersToResp(p, conf));
+    assert_non_null(RDBX_createRespToFileWriter(p, rdbToResp, outfile));
+
+    if (fromBuff) {
+        status = RDB_STATUS_WAIT_MORE_DATA;
+        for (size_t i = 0; i < bufLen && status == RDB_STATUS_WAIT_MORE_DATA; ++i)
+            status = RDB_parseBuff(p, buffer + i, 1, (i == bufLen - 1));
+        free(buffer);
+    } else {
+        while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
+    }
+    *pOut = p;
+    return status;
+}
+
+static RdbxToRespConf respConf(int restore, int delKey) {
+    RdbxToRespConf c = { .supportRestore = restore, .dstRedisVersion = "45.67.89",
+                         .delKeyBeforeWrite = delKey };
+    return c;
+}
+
+/* Run RDB -> RESP file, expecting success */
+static void runOk(const char *rdbfile, RdbxToRespConf *conf, const char *outfile) {
+    RdbParser *p;
+    assert_int_equal(runToResp(rdbfile, conf, 0, outfile, 0, &p), RDB_STATUS_OK);
+    RDB_deleteParser(p);
+}
+
+static size_t countInFile(const char *file, const char *needle) {
+    size_t len, n = 0, nl = strlen(needle);
+    char *data = readFile(file, &len, NULL);
+    for (size_t i = 0; i + nl <= len; ++i)
+        if (memcmp(data + i, needle, nl) == 0) ++n;
+    free(data);
+    return n;
+}
+
+static int sameFile(const char *a, const char *b) {
+    size_t la, lb;
+    char *x = readFile(a, &la, NULL), *y = readFile(b, &lb, NULL);
+    int same = (la == lb) && (memcmp(x, y, la) == 0);
+    free(x);
+    free(y);
+    return same;
+}
+
+/* Two RESP handlers on the same parser (e.g. one for server and one for a file) both
+ * get called when the key exceeds the limit. Both must get the key as commands,
+ * including DEL instead of RESTORE-REPLACE. */
+static void test_r2r_max_restore_size_fallback_two_handlers(void **state) {
+    UNUSED(state);
+    const char *f1 = "./test/tmp/max_restore_two1.resp", *f2 = "./test/tmp/max_restore_two2.resp";
+    const char *expFile = "./test/tmp/max_restore_two_exp.resp";
+    RdbxToRespConf fb = respConf(1, 1), cmds = respConf(0, 1);
+    RdbxToResp *h1, *h2;
+    RdbStatus status;
+
+    runOk("quicklist2_v11.rdb", &cmds, expFile);
+
+    RdbParser *p = RDB_createParserRdb(NULL);
+    RDB_setLogLevel(p, RDB_LOG_ERR);
+    RDB_setMaxRawSize(p, 1);
+    assert_non_null(RDBX_createReaderFile(p, "./test/dumps/quicklist2_v11.rdb"));
+    assert_non_null(h1 = RDBX_createHandlersToResp(p, &fb));
+    assert_non_null(RDBX_createRespToFileWriter(p, h1, f1));
+    assert_non_null(h2 = RDBX_createHandlersToResp(p, &fb));
+    assert_non_null(RDBX_createRespToFileWriter(p, h2, f2));
+    while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
+    assert_int_equal(status, RDB_STATUS_OK);
+    RDB_deleteParser(p);
+
+    assert_true(sameFile(f1, expFile));
+    assert_true(sameFile(f2, expFile));
+}
+
+/* Module keys cannot be loaded by data-type commands: fail clearly, before
+ * anything is written for the key. */
+static void test_r2r_max_restore_size_module_fails(void **state) {
+    UNUSED(state);
+    const char *outFile = "./test/tmp/max_restore_module.resp";
+    RdbxToRespConf conf = respConf(1, 0);
+    RdbParser *p;
+
+    assert_int_equal(runToResp("module.rdb", &conf, 1, outFile, 0, &p), RDB_STATUS_ERROR);
+    assert_int_equal(RDB_getErrorCode(p), RDBX_ERR_RESP_RESTORE_TOO_LARGE);
+    assert_non_null(strstr(RDB_getErrorMessage(p), "`key1`"));
+    assert_non_null(strstr(RDB_getErrorMessage(p), "module data"));
+    RDB_deleteParser(p);
+    assert_int_equal(countInFile(outFile, "RESTORE"), 0);
+}
+
+/* A Roaring bitmap is sent by RESTORE to a target that knows the type. If it exceeds
+ * the limit then it falls back to a plain string by SETRANGE, same output as for a
+ * target that doesn't know the type. The key is deleted once (by the bitmap itself). */
+static void test_r2r_max_restore_size_bitmap_fallback(void **state) {
+    UNUSED(state);
+    const char *outFile = "./test/tmp/max_restore_bitmap.resp";
+    const char *expFile = "./test/tmp/max_restore_bitmap_exp.resp";
+
+    for (int delKey = 0; delKey <= 1; ++delKey) {
+        RdbxToRespConf conf = respConf(1, delKey), oldTarget = respConf(1, delKey);
+        RdbParser *p;
+        oldTarget.dstRedisVersion = "8.10";
+        runOk("bitmap_roaring_v17.rdb", &oldTarget, expFile);
+        assert_int_equal(countInFile(expFile, "RESTORE"), 0);
+
+        assert_int_equal(runToResp("bitmap_roaring_v17.rdb", &conf, 20, outFile, 0, &p), RDB_STATUS_OK);
+        RDB_deleteParser(p);
+        assert_true(countInFile(outFile, "SETRANGE") > 0);
+        assert_true(sameFile(outFile, expFile));
+    }
+}
+
+/* A key is handed over to commands as soon as its raw size passes the limit, in the
+ * middle of its RAW parsing, and the rest of the key is read directly from the reader.
+ * For each possible limit (any cut point of each key) the output must be identical to
+ * the output of RESTORE (key fits) or of data-type commands (key handed over). For
+ * files of multiple keys the output can be a mix of both. With limit 1 no key fits, thus
+ * all of them fall back to commands: byte-identical to a run without RESTORE. */
+static void checkEarlySwitch(const char *rdbfile, size_t limit, int delKey, int fromBuff) {
+    const char *early = "./test/tmp/max_restore_early.resp";
+    const char *restore = "./test/tmp/max_restore_ref_restore.resp";
+    const char *cmds = "./test/tmp/max_restore_ref_cmds.resp";
+    RdbxToRespConf conf = respConf(1, delKey), cmdsConf = respConf(0, delKey);
+
+    RdbParser *p;
+    RdbStatus status = runToResp(rdbfile, &conf, limit, early, fromBuff, &p);
+    RdbRes err = RDB_getErrorCode(p);
+    RDB_deleteParser(p);
+    runOk(rdbfile, &conf, restore);
+    runOk(rdbfile, &cmdsConf, cmds);
+
+    /* A string cannot be handed over. If it exceeds the limit then the parsing fails */
+    if (status != RDB_STATUS_OK) {
+        assert_int_equal(err, RDBX_ERR_RESP_RESTORE_TOO_LARGE);
+        assert_true(countInFile(cmds, "$3\r\nSET\r\n") > 0);
+        return;
+    }
+
+    if (!sameFile(early, restore) && !sameFile(early, cmds)) {
+        size_t numKeys = countInFile(restore, "RESTORE");
+        assert_true(numKeys > 1 && countInFile(early, "RESTORE") < numKeys);
+    }
+    if (limit == 1)
+        assert_int_equal(countInFile(early, "RESTORE"), 0);
+}
+
+/* One file per encoding: list, set, zset, hash (incl. field TTL), stream, array, hash-template
+ * (raw level rewrites REF -> self-contained) and multiple keys. Not strings: they cannot
+ * be handed over, see string_fails. */
+static void test_r2r_max_restore_size_early_switch(void **state) {
+    UNUSED(state);
+    const char *files[] = {
+        "plain_list_v6.rdb", "quicklist2_v11.rdb", "ziplist_v3.rdb", "plain_set_v6.rdb", "set_is_v11.rdb",
+        "set_lp_v11.rdb", "plain_zset_2_v11.rdb", "zset_lp_v11.rdb", "hash_v3.rdb", "hash_lp_v11.rdb",
+        "hash_with_expire_v12.rdb", "hash_zm_v2.rdb", "stream_v11.rdb", "array_v14_mixed_types.rdb",
+        "hash_template_v15.rdb", "hash_template_self_array_lzf_v15.rdb", "multiple_lists_strings.rdb",
+    };
+    const size_t numFiles = sizeof(files) / sizeof(files[0]);
+
+    numFallback = 0;
+    for (size_t i = 0; i < numFiles; ++i) {
+        checkEarlySwitch(files[i], 1, 0, 0);
+        checkEarlySwitch(files[i], 1, 1, 0); /* RESTORE-REPLACE -> DEL */
+
+        for (size_t limit = 2; limit <= 128; ++limit) {
+            checkEarlySwitch(files[i], limit, limit & 1, 0);
+
+            /* async. RDB fed one byte at a time (the group also runs with simulated
+             * WAIT_MORE_DATA). Replayed bytes and the rest read from RDB must be unaffected
+             * by rollbacks. */
+            if (limit % 3 == 0)
+                checkEarlySwitch(files[i], limit, 0, 1);
+        }
+    }
+
+    /* verify that the sweep indeed made many keys fall back (not only RESTORE) */
+    assert_true(numFallback > 100);
+}
+
+/* A string is not handed over to commands (a command sends it whole as well). If it
+ * exceeds the limit then it fails like a module key, before anything is written for it. */
+static void test_r2r_max_restore_size_string_fails(void **state) {
+    UNUSED(state);
+    const char *outFile = "./test/tmp/max_restore_string.resp";
+    RdbxToRespConf conf = respConf(1, 0);
+    RdbParser *p;
+
+    assert_int_equal(runToResp("single_key.rdb", &conf, 1, outFile, 0, &p), RDB_STATUS_ERROR);
+    assert_int_equal(RDB_getErrorCode(p), RDBX_ERR_RESP_RESTORE_TOO_LARGE);
+    assert_non_null(strstr(RDB_getErrorMessage(p), "`xxx`"));
+    assert_non_null(strstr(RDB_getErrorMessage(p), "string"));
+    RDB_deleteParser(p);
+    assert_int_equal(countInFile(outFile, "RESTORE") + countInFile(outFile, "SET"), 0);
+
+    /* RDB_hideKeysInLog(): the key must not be printed in the error message */
+    RdbxToResp *rdbToResp;
+    p = RDB_createParserRdb(NULL);
+    RDB_setLogLevel(p, RDB_LOG_ERR);
+    RDB_hideKeysInLog(p);
+    RDB_setMaxRawSize(p, 1);
+    assert_non_null(RDBX_createReaderFile(p, "./test/dumps/single_key.rdb"));
+    assert_non_null(rdbToResp = RDBX_createHandlersToResp(p, &conf));
+    assert_non_null(RDBX_createRespToFileWriter(p, rdbToResp, outFile));
+    RdbStatus status;
+    while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
+    assert_int_equal(status, RDB_STATUS_ERROR);
+    assert_int_equal(RDB_getErrorCode(p), RDBX_ERR_RESP_RESTORE_TOO_LARGE);
+    assert_null(strstr(RDB_getErrorMessage(p), "xxx"));
+    RDB_deleteParser(p);
+}
+
+/* RDB_setMaxRawSize() with RDB_setRawKeyRehandle() without callback: the parser alone hands
+ * over every key that exceeds the size to the DATA level (the RESP handler isn't aware of
+ * the limit), as long as it is possible. A module key cannot, and fails the parsing. */
+static RdbStatus runWithParserMaxKeySize(const char *rdbfilename, int restore, const char *outfile, RdbRes *err) {
+    char rdbfile[1024];
+    RdbxToResp *rdbToResp;
+    RdbxToRespConf conf = respConf(restore, 0);
+    RdbStatus status;
+
+    snprintf(rdbfile, sizeof(rdbfile), "./test/dumps/%s", rdbfilename);
+    RdbParser *p = RDB_createParserRdb(NULL);
+    RDB_setLogLevel(p, RDB_LOG_ERR);
+    assert_non_null(RDBX_createReaderFile(p, rdbfile));
+    assert_non_null(rdbToResp = RDBX_createHandlersToResp(p, &conf));
+    assert_non_null(RDBX_createRespToFileWriter(p, rdbToResp, outfile));
+    RDB_setMaxRawSize(p, 1);
+    assert_int_equal(RDB_setRawKeyRehandle(p, NULL, NULL), RDB_OK);
+    while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
+    *err = RDB_getErrorCode(p);
+    RDB_deleteParser(p);
+    return status;
+}
+
+static void test_r2r_parser_max_key_size(void **state) {
+    UNUSED(state);
+    const char *files[] = { "quicklist2_v11.rdb", "plain_set_v6.rdb", "hash_with_expire_v12.rdb", "stream_v11.rdb" };
+    const char *expFile = "./test/tmp/parser_max_key_exp.resp";
+    const char *gotFile = "./test/tmp/parser_max_key_got.resp";
+    RdbxToRespConf cmds = respConf(0, 0);
+    RdbRes err;
+
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        runOk(files[i], &cmds, expFile);
+        assert_int_equal(runWithParserMaxKeySize(files[i], 1, gotFile, &err), RDB_STATUS_OK);
+        assert_true(sameFile(gotFile, expFile));
+    }
+
+    /* module key cannot be handed over. Without RESTORE the RESP handler registers no
+     * callback to decide otherwise, so the parser fails it */
+    assert_int_equal(runWithParserMaxKeySize("module.rdb", 0, gotFile, &err), RDB_STATUS_ERROR);
+    assert_int_equal(err, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY);
+    assert_int_equal(runWithParserMaxKeySize("module.rdb", 1, gotFile, &err), RDB_STATUS_ERROR);
+    assert_int_equal(err, RDBX_ERR_RESP_RESTORE_TOO_LARGE);
+}
+
+/* Write RDB (v13) with a single key that has key-metadata attached (opcode 243) */
+static void writeRdbWithKeyMeta(const char *filename, int isList) {
+    static const unsigned char hdr[] = { 'R', 'E', 'D', 'I', 'S', '0', '0', '1', '3', 0xFE, 0x00 };
+    static const unsigned char meta[] = { 0xF3, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x05, 0x00 };
+    static const unsigned char list[] = { 0x01, 0x01, 'k', 0x02, 0x01, 'a', 0x01, 'b' };
+    static const unsigned char str[] = { 0x00, 0x01, 'k', 0x01, 'v' };
+    static const unsigned char eof[] = { 0xFF, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    FILE *fp = fopen(filename, "wb");
+    assert_non_null(fp);
+    fwrite(hdr, 1, sizeof(hdr), fp);
+    fwrite(meta, 1, sizeof(meta), fp);
+    if (isList) fwrite(list, 1, sizeof(list), fp); else fwrite(str, 1, sizeof(str), fp);
+    fwrite(eof, 1, sizeof(eof), fp);
+    fclose(fp);
+}
+
+/* Key-metadata cannot be conveyed by commands. A key that has it attached and exceeds
+ * the limit must fail with a clear error (not silently lose its metadata), before
+ * anything is written for the key. Without exceeding, the key is sent by RESTORE. */
+static void test_r2r_max_restore_size_key_meta_fails(void **state) {
+    UNUSED(state);
+    const char *rdbFile = "./test/tmp/max_restore_key_meta.rdb";
+    const char *outFile = "./test/tmp/max_restore_key_meta.resp";
+    RdbParser *p;
+
+    for (int isList = 0; isList <= 1; ++isList) {
+        writeRdbWithKeyMeta(rdbFile, isList);
+
+        RdbxToRespConf conf = respConf(1, 0);
+        runOk(rdbFile, &conf, outFile);
+        assert_int_equal(countInFile(outFile, "RESTORE"), 1);
+
+        /* RESTORE payload: list=25, string=22 bytes. Any cut point (before/after metadata) */
+        for (size_t limit = 1; limit < (isList ? 25 : 22); ++limit) {
+            assert_int_equal(runToResp(rdbFile, &conf, limit, outFile, 0, &p), RDB_STATUS_ERROR);
+            assert_int_equal(RDB_getErrorCode(p), RDBX_ERR_RESP_RESTORE_TOO_LARGE);
+            assert_non_null(strstr(RDB_getErrorMessage(p), "`k`"));
+            assert_non_null(strstr(RDB_getErrorMessage(p), "key-metadata"));
+            RDB_deleteParser(p);
+            assert_int_equal(countInFile(outFile, "RESTORE") + countInFile(outFile, "RPUSH") +
+                             countInFile(outFile, "SET"), 0);
+        }
+    }
+}
+
+/* Without RESTORE (data-level commands) nothing is aggregated, so the limit has no effect */
+static void test_r2r_max_restore_size_ignored_without_restore(void **state) {
+    UNUSED(state);
+    const char *outFile = "./test/tmp/max_restore_ignored.resp";
+    RdbxToRespConf conf = respConf(0, 0);
+    RdbParser *p;
+    assert_int_equal(runToResp("single_key.rdb", &conf, 1, outFile, 0, &p), RDB_STATUS_OK);
+    RDB_deleteParser(p);
+    assert_int_equal(countInFile(outFile, "SET"), 1);
+}
+
 int group_rdb_to_resp(void) {
     const struct CMUnitTest tests[] = {
 
@@ -734,6 +1078,14 @@ int group_rdb_to_resp(void) {
             cmocka_unit_test(test_r2r_misc_with_stream),
             cmocka_unit_test(test_r2r_multiple_lists_and_strings),
             cmocka_unit_test(test_r2r_del_before_write_restore_replace),
+            cmocka_unit_test(test_r2r_max_restore_size_fallback_two_handlers),
+            cmocka_unit_test(test_r2r_max_restore_size_early_switch),
+            cmocka_unit_test(test_r2r_parser_max_key_size),
+            cmocka_unit_test(test_r2r_max_restore_size_key_meta_fails),
+            cmocka_unit_test(test_r2r_max_restore_size_string_fails),
+            cmocka_unit_test(test_r2r_max_restore_size_module_fails),
+            cmocka_unit_test(test_r2r_max_restore_size_bitmap_fallback),
+            cmocka_unit_test(test_r2r_max_restore_size_ignored_without_restore),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

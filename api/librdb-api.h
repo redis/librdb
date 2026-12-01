@@ -523,8 +523,34 @@ _LIBRDB_API void RDB_IgnoreChecksum(RdbParser *p);
  * raw data (using RDB_createHandlersRaw), it could potentially lead to memory
  * problems in data path. By establishing a MaxRawSize threshold, the size of
  * raw data can be restricted, and if this threshold is exceeded, the parser will
- * terminate its operation. The default threshold is unlimited. */
+ * terminate its operation. The default threshold is unlimited. Can be set by
+ * several handlers, the lowest value is kept. */
 _LIBRDB_API void RDB_setMaxRawSize(RdbParser *p, size_t maxSize);
+_LIBRDB_API size_t RDB_getMaxRawSize(RdbParser *p); /* SIZE_MAX if not set */
+
+/* RDB_setRawKeyRehandle - Re-handle at DATA level a key that exceeds RDB_setMaxRawSize(),
+ * instead of failing the parsing. Once such key (aggregated for RAW handlers) exceeds the
+ * max size, the parser hands it over to the DATA-level handlers without waiting for the
+ * entire key to be read, so peak memory stays about the max size (plus one item, since
+ * a key is handed over only between whole items). Exception: a hash-template key (RDB
+ * v15) that is rewritten into self-contained form is handed over only once read entirely.
+ *
+ * Already-read bytes are replayed and the rest is read directly from the reader. RAW
+ * handlers get no `handleBegin`, `handleFrag`, `handleEnd` or another `handleNewKey` for
+ * such key. `handleEndKey` and the value callbacks go to the DATA handlers, which are
+ * expected to share context with the RAW handlers.
+ *
+ * Optional `cb` is called (at most once per key) when the key exceeds the max size, right
+ * before it is handed over. `sizeSoFar` is a lower bound of the final raw size of the key.
+ * `canRehandle` is 0 if the key can't be handed over: a module key, a string (a command
+ * sends it whole as well), a key with key-metadata (RDB v13+), or no DATA-level handlers.
+ * Then `cb` decides: return an error to fail the key, or RDB_OK to let it stay RAW, above
+ * the max size. Without `cb` the parsing fails.
+ *
+ * Can be called by several RAW handlers, all the callbacks are called (once).
+ * Returns RDB_OK, or RDB_ERR_FAIL_ALLOC. */
+typedef RdbRes (*RdbRehandleKeyCb)(RdbParser *p, void *userData, size_t sizeSoFar, int canRehandle);
+_LIBRDB_API RdbRes RDB_setRawKeyRehandle(RdbParser *p, RdbRehandleKeyCb cb, void *userData);
 
 /* Following function returns a hint for the total number of items in the current
  * parsed key context - to assist with memory allocation or other optimizations.

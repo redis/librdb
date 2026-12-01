@@ -219,6 +219,7 @@ static void *allocEmbeddedBulk(RdbParser *p,
 static RdbStatus readRdbFromReader(RdbParser *p, size_t len, AllocTypeRq type, char *refBuf, BulkInfo **binfo);
 static RdbStatus readRdbFromBuff(RdbParser *p, size_t len, AllocTypeRq type, char *refBuf, BulkInfo **binfo);
 static RdbStatus readRdbWaitMoreDataDbg(RdbParser *p, size_t len, AllocTypeRq type, char *refBuf, BulkInfo **binfo);
+static RdbStatus dispatchOpcode(RdbParser *p);
 
 /*** hidden LIB API function (not declared in librdb-api.h) ***/
 
@@ -272,6 +273,8 @@ _LIBRDB_API RdbParser *RDB_createParserRdb(RdbMemAlloc *memAlloc) {
     p->hideKeysInLog = 0;
     p->logLevel = RDB_LOG_DBG;
     p->maxRawSize = SIZE_MAX;
+    p->rehandle.enabled = 0;
+    p->rehandle.notifiers = NULL;
     p->errorCode = RDB_OK;
     p->handlers[RDB_LEVEL_RAW] = NULL;
     p->handlers[RDB_LEVEL_STRUCT] = NULL;
@@ -495,7 +498,31 @@ _LIBRDB_API void RDB_IgnoreChecksum(RdbParser *p) {
 }
 
 _LIBRDB_API void RDB_setMaxRawSize(RdbParser *p, size_t size) {
-    p->maxRawSize = size;
+    /* can be set by several handlers. Keep the lowest. */
+    if (size < p->maxRawSize)
+        p->maxRawSize = size;
+}
+
+_LIBRDB_API size_t RDB_getMaxRawSize(RdbParser *p) {
+    return p->maxRawSize;
+}
+
+_LIBRDB_API RdbRes RDB_setRawKeyRehandle(RdbParser *p, RdbRehandleKeyCb cb, void *userData) {
+    if (cb) {
+        RehandleNotifier *n = (RehandleNotifier *) RDB_alloc(p, sizeof(RehandleNotifier));
+        if (n == NULL) {
+            RDB_reportError(p, RDB_ERR_FAIL_ALLOC, "RDB_setRawKeyRehandle(): failed to allocate");
+            return RDB_ERR_FAIL_ALLOC;
+        }
+
+        n->cb = cb;
+        n->userData = userData;
+        n->next = p->rehandle.notifiers;
+        p->rehandle.notifiers = n;
+    }
+
+    p->rehandle.enabled = 1;
+    return RDB_OK;
 }
 
 _LIBRDB_API void RDB_log(RdbParser *p, RdbLogLevel lvl, const char *format, ...) {
@@ -837,6 +864,10 @@ static RdbStatus parserMainLoop(RdbParser *p) {
 
             status = peInfo[p->parsingElement].func(p);
 
+            /* element was abandoned. Key moved from RAW to DATA level (see parserRaw.c) */
+            if (unlikely(status == RDB_STATUS_REHANDLE))
+                status = rehandleKeyRawToData(p);
+
             int at = snprintf(buff, sizeof(buff)-1, "[0x%08zx] %s(State=%d)", bytesReadBefore, funcName, stateBefore);
 
             /* print important milestones in parsing */
@@ -860,7 +891,13 @@ static RdbStatus parserMainLoop(RdbParser *p) {
         /* Certain state transitions doesn't pass through the main loop. It is done
          * by flushing the cache via function updateElementState(), and then make
          * direct call or simply pass-through to next state */
-        while ((status = peInfo[p->parsingElement].func(p)) == RDB_STATUS_OK);
+        while (1) {
+            while ((status = peInfo[p->parsingElement].func(p)) == RDB_STATUS_OK);
+
+            /* element was abandoned. Key moved from RAW to DATA level (see parserRaw.c) */
+            if (likely(status != RDB_STATUS_REHANDLE)) break;
+            if ((status = rehandleKeyRawToData(p)) != RDB_STATUS_OK) break;
+        }
     }
     return updateStateAfterParse(p, status);
 }
@@ -872,6 +909,13 @@ static inline void rollbackCache(RdbParser *p) {
 static inline RdbStatus nextParsingElementKeyValue(RdbParser *p,
                                                    ParsingElementType peRawValue,
                                                    ParsingElementType peValue) {
+    /* Key already started at RAW level, and handed over to DATA level (see
+     * RDB_setRawKeyRehandle). NEW_KEY was already delivered. Go straight to value. */
+    if (unlikely(p->rehandle.dispatching)) {
+        p->elmCtx.key.parsingElemType = peValue;
+        return nextParsingElement(p, peValue);
+    }
+
     p->elmCtx.key.handleByLevel = p->handleTypeObjByLevel[p->currOpcode];
     /* Which level should parse this element (raw or struct/data) */
     if (p->handleTypeObjByLevel[p->currOpcode] == RDB_LEVEL_RAW) {
@@ -1716,7 +1760,11 @@ RdbStatus elementNextRdbType(RdbParser *p) {
     /*** ENTER SAFE STATE ***/
 
     p->currOpcode = *((unsigned char *)biType->ref);
+    return dispatchOpcode(p);
+}
 
+/* Select the parsing-element of p->currOpcode. Also used by rehandleKeyRawToData() */
+static RdbStatus dispatchOpcode(RdbParser *p) {
     switch (p->currOpcode) {
         case RDB_OPCODE_EXPIRETIME:         return nextParsingElement(p, PE_EXPIRETIME);
         case RDB_OPCODE_EXPIRETIME_MS:      return nextParsingElement(p, PE_EXPIRETIMEMSEC);
@@ -1814,6 +1862,14 @@ RdbStatus elementNextRdbType(RdbParser *p) {
 
 RdbStatus elementEndKey(RdbParser *p) {
     /*** ENTER SAFE STATE ***/
+
+    /* A key handed over to DATA level must consume exactly the bytes replayed */
+    if (unlikely(p->rehandle.reader.origFunc && p->rehandle.reader.remaining)) {
+        RDB_reportError(p, RDB_ERR_GENERAL, "elementEndKey(): %zu replayed bytes left unparsed",
+                        p->rehandle.reader.remaining);
+        return RDB_STATUS_ERROR;
+    }
+
     CALL_HANDLERS_CB_NO_ARGS(p, NOP, p->elmCtx.key.handleByLevel, common.handleEndKey);
 
     p->elmCtx.key.info.dataType = RDB_DATA_TYPE_MAX;
@@ -4122,6 +4178,102 @@ static RdbStatus readRdbFromReader(RdbParser *p, size_t len, AllocTypeRq type, c
         assert(res == RDB_STATUS_WAIT_MORE_DATA);
     }
     return res;
+}
+
+/* Reader that serves bytes already read (and aggregated by the raw level) ahead of
+ * the real reader. Used when a key is handed over from RAW to DATA level.
+ * Replayed bytes are not counted again in `bytesRead`/checksum (already done on
+ * first read). The key is handed over only after RAW level read whole items, which are
+ * the very items that DATA level reads, so an item never begins in the replayed bytes
+ * and ends beyond them. */
+static RdbStatus readRdbRehandle(RdbParser *p, size_t len, AllocTypeRq type, char *refBuf, BulkInfo **binfo) {
+    BulkInfo *segs = p->rawCtx.bulkArray;
+
+    if (p->rehandle.reader.remaining == 0) {
+        /* done replay. Back to the real reader. Release the aggregated bytes */
+        p->readRdbFunc = p->rehandle.reader.origFunc;
+        p->rehandle.reader.origFunc = NULL;
+        rehandleReplayDone(p);
+        return p->readRdbFunc(p, len, type, refBuf, binfo);
+    }
+
+    IF_NOT_OK_RETURN(allocFromCache(p, len, type, refBuf, binfo));
+
+    /* already filled (parser rollback) */
+    if ((*binfo)->written == DONE_FILL_BULK)
+        return RDB_STATUS_OK;
+
+    if (unlikely(len > p->rehandle.reader.remaining)) {
+        RDB_reportError(p, RDB_ERR_GENERAL, "readRdbRehandle(): item of %zu bytes exceeds the %zu replayed bytes left",
+                        len, p->rehandle.reader.remaining);
+        return RDB_STATUS_ERROR;
+    }
+
+    char *dst = (char *) (*binfo)->ref;
+    size_t left = len;
+
+    while (left) {
+        BulkInfo *s = segs + p->rehandle.reader.seg;
+        size_t avail = s->written - p->rehandle.reader.off;
+        if (avail == 0) {
+            ++p->rehandle.reader.seg;
+            p->rehandle.reader.off = 0;
+            continue;
+        }
+        size_t n = (avail < left) ? avail : left;
+        memcpy(dst, (char *) s->ref + p->rehandle.reader.off, n);
+        dst += n;
+        left -= n;
+        p->rehandle.reader.off += n;
+        p->rehandle.reader.remaining -= n;
+    }
+
+    (*binfo)->written = DONE_FILL_BULK;
+    return RDB_STATUS_OK;
+}
+
+/* Hand over the current key from RAW to DATA level (see RDB_setRawKeyRehandle).
+ * Aggregated bytes [type][value...] are replayed (by readRdbRehandle) to DATA-level
+ * parsing-element of the value. The type byte itself is skipped, as in plain flow,
+ * it's not part of the value parsing. Aggregated bulks stay alive until entirely
+ * replayed. */
+RdbStatus rehandleKeyRawToData(RdbParser *p) {
+    RawContext *ctx = &p->rawCtx;
+    BulkInfo *segs = ctx->bulkArray;
+    size_t skip = ctx->valueOffset;
+
+    assert(p->rehandle.reader.origFunc == NULL && skip <= ctx->totalSize);
+
+    ctx->rehandled = 1;
+
+    /* If switched in the middle of RAW parsing of the value, then abandon sub-element */
+    p->callSubElm.callerElm = PE_MAX;
+
+    /* Take the opcode from the first aggregated byte (no key-metadata ahead of it, such
+     * key is not handed over) - REF forms of hash-templates are rewritten by the raw
+     * level into self-contained form */
+    p->currOpcode = ((unsigned char *) segs[0].ref)[0];
+    p->elmCtx.key.handleByLevel = RDB_LEVEL_DATA;
+
+    /* Start replaying the aggregated bytes, from the value */
+    size_t seg = 0, off = 0, remaining = ctx->totalSize - skip;
+    while (skip) {
+        size_t avail = segs[seg].written - off;
+        if (avail == 0) { ++seg; off = 0; continue; }
+        size_t n = (avail < skip) ? avail : skip;
+        off += n;
+        skip -= n;
+    }
+    p->rehandle.reader.seg = seg;
+    p->rehandle.reader.off = off;
+    p->rehandle.reader.remaining = remaining;
+    p->rehandle.reader.origFunc = p->readRdbFunc;
+    p->readRdbFunc = readRdbRehandle;
+
+    p->rehandle.dispatching = 1;
+    RdbStatus st = dispatchOpcode(p);
+    p->rehandle.dispatching = 0;
+    return st;
 }
 
 static RdbStatus readRdbFromBuff(RdbParser *p, size_t len, AllocTypeRq type, char *refBuf, BulkInfo **binfo) {

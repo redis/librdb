@@ -211,6 +211,8 @@ static int setRdbVerFromDestRedisVer(RdbxToResp *ctx) {
     return 0;
 }
 
+static RdbRes onKeySizeExceeded(RdbParser *p, void *userData, size_t sizeSoFar, int canRehandle);
+
 /*
  * This function Resolves whether the parser can support RESTORE commands. That is, if
  * requested via configuration to support RESTORE, yet it is required to verify that
@@ -233,6 +235,18 @@ static RdbRes resolveSupportRestore(RdbParser *p, RdbxToResp *ctx) {
                 ctx->keyCtx.delBeforeWrite = DEL_KEY_BEFORE_BY_RESTORE_REPLACE;
             }
         }
+    }
+
+    if (ctx->conf.supportRestore) {
+        /* Max raw size, if set, is the max RESTORE payload (e.g. `proto-max-bulk-len`),
+         * which is the raw value + 10 bytes (version & CRC) */
+        size_t maxSize = RDB_getMaxRawSize(p);
+        if (maxSize != SIZE_MAX)
+            RDB_setMaxRawSize(p, (maxSize > 10) ? maxSize - 10 : 0);
+
+        /* Hand over a key to commands as soon as it exceeds the max raw size, instead
+         * of failing */
+        IF_NOT_OK_RETURN(RDB_setRawKeyRehandle(p, onKeySizeExceeded, ctx));
     }
 
     /* Now that it is being decided whether to use RESTORE or not, configure accordingly
@@ -1326,8 +1340,9 @@ static RdbRes writeBitmapLength(RdbxToResp *ctx, uint64_t byteLen) {
     return writeSetRange(ctx, byteLen - 1, "\0", 1);
 }
 
-/* Reached only if the target is older than 8.12 (see resolveSupportRestore()).
- * It doesn't know Roaring bitmaps, so the bitmap is written as a plain string:
+/* Reached if the target is older than 8.12 (see resolveSupportRestore()) and doesn't
+ * know Roaring bitmaps, or if the RESTORE payload of the bitmap exceeds the max size
+ * (see onKeySizeExceeded()). Then the bitmap is written as a plain string:
  * a SETRANGE that sets its length, then one SETRANGE per chunk. Neither side
  * builds the full string in one piece, but the target ends up holding all of
  * its logical length, which for a sparse bitmap can be far more than what it
@@ -1339,8 +1354,9 @@ static RdbRes toRespBitmapMetadata(RdbParser *p, void *userData, uint64_t byteLe
 
     if (byteLen > maxSize) {
         RDB_reportError(p, (RdbRes) RDBX_ERR_RESP_BITMAP_TOO_LARGE,
-                        "Cannot load bitmap key into target Redis version older than 8.12. It can only "
-                        "be converted to a plain string of %" PRIu64 " bytes, which exceeds the configured "
+                        "Cannot load bitmap key as a Roaring bitmap (target Redis version older than 8.12, "
+                        "or RESTORE payload too large). It can only be converted to a plain string of "
+                        "%" PRIu64 " bytes, which exceeds the configured "
                         "max bitmap size (%" PRIu64 " bytes)", byteLen, maxSize);
         return (RdbRes) RDBX_ERR_RESP_BITMAP_TOO_LARGE;
     }
@@ -1393,13 +1409,55 @@ static RdbRes toRespRestoreBeginModuleAux(RdbParser *p, void *userData, RdbBulk 
     return RDB_OK;
 }
 
+/* Callback as soon as the raw size of current key (not yet entirely read) exceeds
+ * RDB_setMaxRawSize() (see resolveSupportRestore()). The RESTORE payload (value + 10
+ * bytes of version & CRC) is then at least `sizeSoFar + 10` bytes. Nothing was written
+ * yet for this key.
+ *
+ * If the parser hands the key over (`canRehandle`) then fall back to data-level commands
+ * (as without RESTORE) for this key only: the parser replays the key's bytes to DATA-level
+ * handlers (this ctx) and won't call toRespRestoreFrag/FragEnd. Otherwise (module key,
+ * string, or key with attached key metadata that would be lost) fail. */
+static RdbRes onKeySizeExceeded(RdbParser *p, void *userData, size_t sizeSoFar, int canRehandle) {
+    RdbxToResp *ctx = userData;
+
+    /* Key was filtered out. This handler didn't get it */
+    if (ctx->keyCtx.key == NULL)
+        return RDB_OK;
+
+    char keyBuf[9]; /* key is printed as hash if RDB_hideKeysInLog() */
+    char *key = __RDB_key(p, ctx->keyCtx.key, keyBuf);
+
+    if (canRehandle) {
+        RDB_log(p, RDB_LOG_WRN, "Key `%s`: RESTORE payload size (at least %zu bytes) exceeds the limit. "
+                "Falling back to data-type commands.", key, sizeSoFar + 10);
+
+        /* RESTORE-REPLACE was meant to clear the key. Now it needs explicit DEL. (A
+         * bitmap, which becomes a plain string, deletes the key by itself. See
+         * toRespBitmapMetadata()) */
+        if (ctx->keyCtx.delBeforeWrite == DEL_KEY_BEFORE_BY_RESTORE_REPLACE &&
+            ctx->keyCtx.info.opcode != _RDB_TYPE_BITMAP)
+            return writeDelKey(ctx);
+        return RDB_OK;
+    }
+
+    RDB_reportError(p, (RdbRes) RDBX_ERR_RESP_RESTORE_TOO_LARGE,
+                    "Key `%s`: RESTORE payload size (at least %zu bytes) exceeds the limit. "
+                    "This key (%s) cannot be loaded by data-type commands. Raise the limit "
+                    "(--max-restore-size) if the target allows it (proto-max-bulk-len).",
+                    key, sizeSoFar + 10,
+                    (ctx->keyCtx.info.numMeta > 0) ? "has attached key-metadata (RDB v13+) that would be lost" :
+                    (ctx->keyCtx.info.dataType == RDB_DATA_TYPE_MODULE) ? "module data" :
+                    (ctx->keyCtx.info.dataType == RDB_DATA_TYPE_STRING) ? "string" : "not handed over");
+    return (RdbRes) RDBX_ERR_RESP_RESTORE_TOO_LARGE;
+}
+
 /* Callback on start of serializing value of a key. Following this call, one
  * or more calls will be made to toRespRestoreFrag() to stream fragments of the
  * serialized data. And at the end toRespRestoreFragEnd() will be called */
 static RdbRes toRespRestoreBegin(RdbParser *p, void *userData, size_t size) {
     UNUSED(p);
     RdbxToResp *ctx = userData;
-
     /* reset restoreCtx */
     ctx->restoreCtx.restoreSize = size;
     ctx->restoreCtx.sentFirstFrag = 0;

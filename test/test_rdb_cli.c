@@ -126,6 +126,21 @@ static void test_rdb_cli_filter_invalid_input(void **state) {
     runSystemCmd(" $RDB_CLI_CMD ./test/dumps/single_key.rdb -k \"[*x\" json | grep \"FilterKey: Error compiling regular expression\" > /dev/null");
 }
 
+static void test_rdb_cli_max_restore_size(void **state) {
+    UNUSED(state);
+    /* keys that were filtered out are not reported as exceeding the limit */
+    assert_string_equal(
+        runSystemCmd("$RDB_CLI_CMD ./test/dumps/multiple_lists_strings.rdb -K mylist resp -r -d"
+                     " --max-restore-size 40 > /dev/null 2>&1; echo $?"), "0\n");
+    assert_string_equal(
+        runSystemCmd("$RDB_CLI_CMD ./test/dumps/module.rdb -T module resp -r"
+                     " --max-restore-size 1 > /dev/null 2>&1; echo $?"), "0\n");
+    /* invalid value */
+    assert_string_equal(
+        runSystemCmd("$RDB_CLI_CMD ./test/dumps/single_key.rdb resp -r --max-restore-size 512MB"
+                     " | grep -c \"must be a integer\""), "1\n");
+}
+
 static void test_rdb_cli_filter_type(void **state) {
     UNUSED(state);
 
@@ -299,6 +314,7 @@ int group_test_rdb_cli(void) {
             cmocka_unit_test_setup(test_rdb_cli_filter_expire, setupTest),
             cmocka_unit_test_setup(test_rdb_cli_filter_mix, setupTest),
             cmocka_unit_test_setup(test_rdb_cli_input_fd_reader, setupTest),
+            cmocka_unit_test_setup(test_rdb_cli_max_restore_size, setupTest),
             cmocka_unit_test_setup(test_rdb_cli_redis_auth, setupTest),
             cmocka_unit_test_setup(test_rdb_cli_print, setupTest),
             cmocka_unit_test_setup(test_rdb_cli_print_sha256, setupTest),

@@ -57,22 +57,33 @@ static int getOptArg(int argc, char* argv[], int *at, const char *abbrvOpt, char
  * an integer, and verifies that it is within the specified boundaries. It also
  * sets a `flag` if provided.
  */
-static int getOptArgVal(int argc, char* argv[], int *at, char *abbrvOpt, char *opt,
-                        int *flag, int *val, int min, int max) {
+static int getOptArgVal64(int argc, char* argv[], int *at, char *abbrvOpt, char *opt,
+                          int *flag, long long *val, long long min, long long max) {
     const char *valStr;
     if (getOptArg(argc, argv, at,  abbrvOpt, opt, flag, &valStr)) {
 
-        *val = atoi(valStr);
+        char *end;
+        *val = strtoll(valStr, &end, 10);
 
-        /* check boundaries. Condition support also the limits INT_MAX and INT_MIN. */
-        if (!((*val>=min) && (*val <=max))) {
-            loggerWrap(RDB_LOG_ERR, "Value of %s (%s) must be a integer between %d and %d",
-                       opt, abbrvOpt, min, max);
+        /* check boundaries. Condition support also the limits LLONG_MAX and LLONG_MIN. */
+        if ((end == valStr) || (*end != '\0') || !((*val>=min) && (*val <=max))) {
+            loggerWrap(RDB_LOG_ERR, "Value of %s%s%s%s must be a integer between %lld and %lld", opt,
+                       abbrvOpt ? " (" : "", abbrvOpt ? abbrvOpt : "", abbrvOpt ? ")" : "", min, max);
             exit(1);
         }
         return 1;
     }
     return 0;
+}
+
+/* Same as getOptArgVal64, for int */
+static int getOptArgVal(int argc, char* argv[], int *at, char *abbrvOpt, char *opt,
+                        int *flag, int *val, int min, int max) {
+    long long v;
+    if (!getOptArgVal64(argc, argv, at, abbrvOpt, opt, flag, &v, min, max))
+        return 0;
+    *val = (int) v;
+    return 1;
 }
 
 /* Same as getOptArgVal() for a size in bytes, which may exceed the range of int */
@@ -182,6 +193,9 @@ static void printUsage(int shortUsage) {
 
     printf("FORMAT_OPTIONS ('redis'|'resp'):\n");
     printf("\t-r, --support-restore         Use the RESTORE command when possible\n");
+    printf("\t    --max-restore-size <BYTES> Max RESTORE payload per key (default: 0 = no limit).\n");
+    printf("\t                              Redis rejects bulks above proto-max-bulk-len. A larger key is translated\n");
+    printf("\t                              to data-type commands instead if possible. Otherwise fail.\n");
     printf("\t-d, --del-before-write        Delete each key before writing. Relevant for non-empty db\n");
     printf("\t-f, --func-replace-if-exist   Replace function-library if already exists in the same name rather than aborting\n");
     printf("\t-t, --target-redis-ver <VER>  Specify the target Redis version. Helps determine which commands can\n");
@@ -276,6 +290,7 @@ static RdbRes formatRedis(RdbParser *parser, int argc, char **argv) {
     const char *output = NULL;
     RdbxRedisAuth auth = {0};
     RdbxToRespConf conf = { 0 };
+    long long maxRestoreSize = 0; /* 0 = no limit */
     int commandEnum=0, startCmdNum=0, pipeDepthVal=0, port = 6379;
     RdbxRespToRedisLoader *respToRedis;
     RdbxToResp *rdbToResp, *rdbToResp2;
@@ -301,6 +316,7 @@ static RdbRes formatRedis(RdbParser *parser, int argc, char **argv) {
         if (getOptArg(argc, argv, &at, "-h", "--hostname", NULL, &hostname)) continue;
         if (getOptArgVal(argc, argv, &at, "-p", "--port", NULL, &port, 1, 65535)) continue;
         if (getOptArg(argc, argv, &at, "-r", "--support-restore", &(conf.supportRestore), NULL)) continue;
+        if (getOptArgVal64(argc, argv, &at, NULL, "--max-restore-size", NULL, &maxRestoreSize, 0, LLONG_MAX)) continue;
         if (getOptArg(argc, argv, &at, "-d", "--del-before-write", &(conf.delKeyBeforeWrite), NULL)) continue;
         if (getOptArg(argc, argv, &at, "-f", "--func-replace-if-exist", &(conf.funcLibReplaceIfExist), NULL)) continue;
         if (getOptArg(argc, argv, &at, "-1", "--single-db", &(conf.singleDb), NULL)) continue;
@@ -395,6 +411,9 @@ static RdbRes formatRedis(RdbParser *parser, int argc, char **argv) {
     }
 #endif
 
+    if (maxRestoreSize && conf.supportRestore)
+        RDB_setMaxRawSize(parser, (size_t) maxRestoreSize);
+
     if ((rdbToResp = RDBX_createHandlersToResp(parser, &conf)) == NULL)
         return RDB_ERR_GENERAL;
 
@@ -435,12 +454,14 @@ static RdbRes formatResp(RdbParser *parser, int argc, char **argv) {
     int commandEnum = 0,  startCmdNum=0;
 
     RdbxToRespConf conf = { 0 };
+    long long maxRestoreSize = 0; /* 0 = no limit */
 
     /* parse specific command options */
     for (int at = 1; at < argc; ++at) {
         char *opt = argv[at];
         if (getOptArg(argc, argv, &at, "-o", "--output", NULL, &output)) continue;
         if (getOptArg(argc, argv, &at, "-r", "--support-restore", &(conf.supportRestore), NULL)) continue;
+        if (getOptArgVal64(argc, argv, &at, NULL, "--max-restore-size", NULL, &maxRestoreSize, 0, LLONG_MAX)) continue;
         if (getOptArg(argc, argv, &at, "-d", "--del-before-write", &(conf.delKeyBeforeWrite), NULL)) continue;
         if (getOptArg(argc, argv, &at, "-f", "--func-replace-if-exist", &(conf.funcLibReplaceIfExist), NULL)) continue;
         if (getOptArg(argc, argv, &at, "-1", "--single-db", &(conf.singleDb), NULL)) continue;
@@ -454,6 +475,9 @@ static RdbRes formatResp(RdbParser *parser, int argc, char **argv) {
         printUsage(1);
         return RDB_ERR_GENERAL;
     }
+
+    if (maxRestoreSize && conf.supportRestore)
+        RDB_setMaxRawSize(parser, (size_t) maxRestoreSize);
 
     if ((rdbToResp = RDBX_createHandlersToResp(parser, &conf)) == NULL)
         return RDB_ERR_GENERAL;

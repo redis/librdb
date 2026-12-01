@@ -16,6 +16,12 @@
   longer shift their values. All other error codes keep their values.
 
 ### New Features
+- **RESTORE payload limit with per-key fallback to commands**: with RESTORE, a key
+  whose payload exceeds `RDB_setMaxRawSize()` (rdb-cli `--max-restore-size`, default
+  no limit; Redis `proto-max-bulk-len` is 512MB) is emitted with data-type commands
+  instead of failing. Module keys, strings and keys with key-metadata can't, and fail with
+  `RDBX_ERR_RESP_RESTORE_TOO_LARGE`. New parser API `RDB_setRawKeyRehandle()` and
+  `RDB_getMaxRawSize()`; `RDB_setMaxRawSize()` now keeps the lowest value set.
 - **RDB v17 Support (Redis 8.12), part 1 - set member expiration**: accept format
   version 17 and parse the two new set encodings, `RDB_TYPE_SET_METADATA`
   (hashtable, min-expiry header + per-member relative TTL) and

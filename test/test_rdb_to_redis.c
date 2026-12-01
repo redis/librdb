@@ -21,6 +21,9 @@ static int setupTest(void **state) {
     return 0;
 }
 
+/* If non-zero, applied as RDB_setMaxRawSize() (max RESTORE payload) by rdb_to_tcp() */
+static size_t rdbToTcpMaxRestoreSize = 0;
+
 void rdb_to_tcp(const char *rdbfile, int pipelineDepth, int isRestore, char *respFileName) {
     RdbxRespToRedisLoader *r2r;
     RdbxToResp *rdbToResp1, *rdbToResp2;
@@ -34,6 +37,7 @@ void rdb_to_tcp(const char *rdbfile, int pipelineDepth, int isRestore, char *res
 
     RdbParser *parser = RDB_createParserRdb(NULL);
     RDB_setLogLevel(parser, RDB_LOG_ERR);
+    if (rdbToTcpMaxRestoreSize) RDB_setMaxRawSize(parser, rdbToTcpMaxRestoreSize);
     assert_non_null(RDBX_createReaderFile(parser, rdbfile));
     assert_non_null(rdbToResp1 = RDBX_createHandlersToResp(parser, &rdb2respConf));
     assert_non_null(r2r = RDBX_createRespToRedisTcp(parser, rdbToResp1, NULL, "127.0.0.1", getRedisPort(), NULL));
@@ -156,6 +160,37 @@ static void test_rdb_to_redis_common(const char *rdbfile, int ignoreListOrder, c
      * and one time with RESTORE, Playing against new version. */
     for (int isRestore = 0 ; isRestore <= 1 ; ++isRestore)
         test_rdb_to_redis_common_mode(rdbfile, ignoreListOrder, expRespCmd, expJsonFile, isRestore);
+}
+
+/* Keys whose RESTORE payload exceeds RDB_setMaxRawSize() are loaded by data-type
+ * commands (RDB_setRawKeyRehandle), the others by RESTORE. Result must match the
+ * source in either case. */
+static void test_rdb_to_redis_max_restore_size_fallback(void **state) {
+    UNUSED(state);
+    const char *files[] = { "quicklist2_v11.rdb", "hash_v3.rdb", "plain_set_v6.rdb", "plain_zset_2_v11.rdb",
+                            "stream_v11.rdb" };
+    /* RDB v11 is restored only by Redis 7.2 and above */
+    int restoreV11 = (serverMajorVer > 7) || ((serverMajorVer == 7) && (serverMinorVer >= 2));
+    char path[256];
+
+    /* Size 1: no key fits. All of them fall back to commands */
+    rdbToTcpMaxRestoreSize = 1;
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        snprintf(path, sizeof(path), "%s%s", DUMP_FOLDER(""), files[i]);
+        test_rdb_to_redis_common_mode(path, 0, NULL, NULL, 1);
+        assert_file_payload(TMP_FOLDER("cmd.resp"), "RESTORE", 7, M_SUBSTR, 0);
+    }
+
+    /* Size 40: max RESTORE payload of 30, since each of the two RESP handlers of
+     * rdb_to_tcp() lowers the size by 10. One list exceeds it and falls back, while
+     * the other keys, strings included, are loaded by RESTORE */
+    rdbToTcpMaxRestoreSize = 40;
+    test_rdb_to_redis_common_mode(DUMP_FOLDER("multiple_lists_strings.rdb"), 0, NULL, NULL, 1);
+    assert_file_payload(TMP_FOLDER("cmd.resp"), "RPUSH", 5, M_SUBSTR, 1);
+    if (restoreV11)
+        assert_file_payload(TMP_FOLDER("cmd.resp"), "RESTORE", 7, M_SUBSTR, 1);
+
+    rdbToTcpMaxRestoreSize = 0;
 }
 
 static void test_rdb_to_redis_single_string(void **state) {
@@ -1212,6 +1247,7 @@ int group_rdb_to_redis(void) {
     const struct CMUnitTest tests[] = {
             /* string */
             cmocka_unit_test_setup(test_rdb_to_redis_single_string, setupTest),
+            cmocka_unit_test_setup(test_rdb_to_redis_max_restore_size_fallback, setupTest),
             /* list */
             cmocka_unit_test_setup(test_rdb_to_redis_single_list, setupTest),
             cmocka_unit_test_setup(test_rdb_to_redis_plain_list, setupTest),
