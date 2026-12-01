@@ -23,6 +23,8 @@ CFLAGS      = -D_DEFAULT_SOURCE -fPIC $(OPTIMIZATION) $(STD) $(STACK) $(WARNS)
 DEBUG       = -g3 -DDEBUG=1
 LIBS        = -l cmocka -L $(LIB_DIR) -l $(LIB_NAME) -l $(LIB_NAME_EXT) $(LIBHIREDIS)
 LIBS_STATIC = -l cmocka -L $(LIB_DIR) $(LIB_DIR)/lib$(LIB_NAME).a $(LIB_DIR)/lib$(LIB_NAME_EXT).a $(LIBHIREDIS)
+# Relink the tests when a library changes
+LIB_DEPS    = $(LIB_DIR)/lib$(LIB_NAME).a $(LIB_DIR)/lib$(LIB_NAME_EXT).a $(LIBHIREDIS)
 
 ifeq ($(BUILD_TLS),yes)
 	CFLAGS += -DUSE_OPENSSL=1
@@ -43,10 +45,10 @@ endif
 all: $(TARGET_TEST) $(TARGET_TEST_STATIC)
 	@echo "Done.";
 
-$(TARGET_TEST): $(OBJECTS)
+$(TARGET_TEST): $(OBJECTS) $(LIB_DEPS)
 	$(CC) $(OBJECTS) -o $@ $(DEBUG) $(CFLAGS) $(LIBS)
 
-$(TARGET_TEST_STATIC): $(OBJECTS)
+$(TARGET_TEST_STATIC): $(OBJECTS) $(LIB_DEPS)
 	$(CC) $(OBJECTS) -o $@ $(DEBUG) $(CFLAGS) $(LIBS_STATIC)
 
 -include $(OBJECTS:.o=.d)
