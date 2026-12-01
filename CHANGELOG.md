@@ -1,4 +1,4 @@
-## [Unreleased]
+## [3.0.0] - 2026-12-01
 
 ### Breaking Changes
 - **Set callbacks carry member expiry**: `handleSetMember` (DATA level) and
