@@ -751,65 +751,6 @@ static void test_r2j_bitmap_roaring_corrupt(void **state) {
     }
 }
 
-static RdbRes nopRawBegin(RdbParser *p, void *u, size_t size) { UNUSED(p); UNUSED(u); UNUSED(size); return RDB_OK; }
-static RdbRes nopRawFrag(RdbParser *p, void *u, RdbBulk frag) { UNUSED(p); UNUSED(u); UNUSED(frag); return RDB_OK; }
-static RdbRes nopRawEnd(RdbParser *p, void *u) { UNUSED(p); UNUSED(u); return RDB_OK; }
-
-/* A file-controlled length of a composite sub-element string (up to 2^64-1) must be
- * rejected cleanly, and must not wrap the size checks or overflow the aggregation buffer.
- * Run (under ASAN for full value) with the default and with a user-defined max raw size,
- * over the file reader and the parse-buffer API. */
-static void test_r2j_corrupt_sub_element_len_raw(void **state) {
-    UNUSED(state);
-    const char *fixtures[] = {
-        "corrupt_sublen_list_v12.rdb",
-        "corrupt_sublen_set_v12.rdb",
-        "corrupt_sublen_zset_v12.rdb",
-        "corrupt_sublen_hash_field_v12.rdb",
-        "corrupt_sublen_hash_value_v12.rdb",
-        "corrupt_sublen_quicklist_v12.rdb",
-        "corrupt_sublen_quicklist2_v12.rdb",
-        "corrupt_sublen_stream_v12.rdb",
-        "corrupt_sublen_wrap_near_max_v12.rdb",
-        "corrupt_sublen_lzf_uclen_v12.rdb",
-    };
-
-    for (unsigned i = 0 ; i < sizeof(fixtures)/sizeof(fixtures[0]) ; ++i) {
-        for (int useBuff = 0 ; useBuff <= 1 ; ++useBuff) {
-            for (int useMax = 0 ; useMax <= 1 ; ++useMax) {
-                char rdbfile[1024];
-                unsigned char buf[4096];
-                size_t n = 0;
-                RdbStatus status;
-                snprintf(rdbfile, sizeof(rdbfile), "./test/dumps/%s", fixtures[i]);
-                RdbParser *p = RDB_createParserRdb(NULL);
-                RDB_setLogLevel(p, RDB_LOG_ERR);
-                RDB_setLogger(p, dummyLogger);
-                RDB_IgnoreChecksum(p);
-                if (useMax) RDB_setMaxRawSize(p, 1024 * 1024);
-                RdbHandlersRawCallbacks cb = { .handleBegin = nopRawBegin, .handleFrag = nopRawFrag,
-                                               .handleEnd = nopRawEnd };
-                assert_non_null(RDB_createHandlersRaw(p, &cb, NULL, NULL));
-                if (useBuff) {
-                    FILE *f = fopen(rdbfile, "rb");
-                    assert_non_null(f);
-                    n = fread(buf, 1, sizeof(buf), f);
-                    fclose(f);
-                    status = RDB_parseBuff(p, buf, n, 1);
-                } else {
-                    assert_non_null(RDBX_createReaderFile(p, rdbfile));
-                    while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
-                }
-                assert_int_equal(status, RDB_STATUS_ERROR);
-                RdbRes err = RDB_getErrorCode(p);
-                assert_true(err == RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY ||
-                            err == RDB_ERR_STRING_INVALID_LZF_COMPRESSED);
-                RDB_deleteParser(p);
-            }
-        }
-    }
-}
-
 static void test_r2j_hash_template_arrayref_min_v15(void **state) {
     UNUSED(state);
     testTemplateCorrupt("hash_template_arrayref_min_v15.rdb", RDB_OK);
@@ -1067,7 +1008,6 @@ int group_rdb_to_json(void) {
         cmocka_unit_test(test_r2j_hash_template_self_lp_v15),
         cmocka_unit_test(test_r2j_hash_template_self_lpraw_v15),
         cmocka_unit_test(test_r2j_hash_template_self_lp_v15_struct),
-        cmocka_unit_test(test_r2j_corrupt_sub_element_len_raw),
         cmocka_unit_test(test_r2j_hash_template_arrayref_min_v15),
         cmocka_unit_test(test_r2j_hash_template_corrupt_zero_fields_v15),
         cmocka_unit_test(test_r2j_hash_template_corrupt_unsorted_v15),

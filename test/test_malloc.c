@@ -92,8 +92,7 @@ static void test_string_len_alloc_failure(void **state) {
     UNUSED(state);
     static const struct {
         const char *file;
-        int minLevel;  /* values at raw level take the aggregated buffers path, tested by
-                        * test_r2j_corrupt_sub_element_len_raw */
+        int minLevel;  /* values at raw level take another path (aggregated buffers) */
     } fixtures[] = {
         {"string_len_overflow_aux_key_v12.rdb",  RDB_LEVEL_RAW},    /* aux key of 2^64-1 */
         {"string_len_overflow_aux_val_v12.rdb",  RDB_LEVEL_RAW},    /* aux value of 2^64-1 */
