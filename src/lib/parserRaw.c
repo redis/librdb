@@ -20,6 +20,9 @@
 #include "../../deps/redis/intset.h"
 
 #define MAX_STRING_WRITE_CHUNK (1024*63)
+/* Upper bound for any single aggregated request or LZF uncompressed length. Leaves room
+ * for the +1 terminator, bulk header and buffer growth without wrapping size_t. */
+#define AGG_HARD_MAX (SIZE_MAX / 4)
 #define DATA_SIZE_UNKNOWN_AHEAD 0
 
 #define RAW_AGG_MAX_NUM_BULKS 96
@@ -446,9 +449,21 @@ RdbStatus elementRawString(RdbParser *p) {
             }
 
             if (strCtx->encoding == RDB_ENC_LZF) {
+                if (strCtx->uclen > AGG_HARD_MAX) {
+                    RDB_reportError(p, RDB_ERR_STRING_INVALID_LZF_COMPRESSED,
+                                    "elementRawString(): LZF uncompressed length too big");
+                    return RDB_STATUS_ERROR;
+                }
                 bulkUnmanagedAlloc(p, strCtx->uclen, UNMNG_RQ_ALLOC, NULL, &binfoDec);
+                if (unlikely(binfoDec.ref == NULL)) {
+                    RDB_reportError(p, RDB_ERR_FAIL_ALLOC,
+                        "elementRawString(): failed to allocate %" PRIu64 " bytes for LZF decompression",
+                        (uint64_t) strCtx->uclen);
+                    return RDB_STATUS_ERROR;
+                }
 
                 if (lzf_decompress(binfoEnc->ref, strCtx->len, binfoDec.ref, strCtx->uclen) != strCtx->uclen) {
+                    bulkUnmanagedFree(p, &binfoDec);
                     RDB_reportError(p, RDB_ERR_STRING_INVALID_LZF_COMPRESSED,
                                    "elementRawString(): Invalid LZF compressed string");
                     return RDB_STATUS_ERROR;
@@ -2081,9 +2096,17 @@ static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq) {
     BulkInfo *currBuff = ctx->bulkArray + ctx->curBulkIndex;
     size_t freeRoomLeft = currBuff->len - currBuff->written;
 
+    /* Hard ceiling, regardless of maxRawSize and rehandle. A file-controlled length must
+     * never wrap the arithmetic here, or in the allocators (len+1, header+len). */
+    if (unlikely(ctx->totalSize > AGG_HARD_MAX || numBytesRq > AGG_HARD_MAX - ctx->totalSize)) {
+        RDB_reportError(p, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY,
+                        "Maximum raw length exceeded for key (requested=%zu)", numBytesRq);
+        return RDB_STATUS_ERROR;
+    }
+
     /* If RDB_setRawKeyRehandle() was called, then a key isn't failed here. Once it exceeds
-     * the max size it is re-handled or failed by rehandleNotify() */
-    if (unlikely(p->maxRawSize < ctx->totalSize + numBytesRq) &&
+     * the max size it is re-handled or failed by rehandleNotify(). Subtraction form, no wrap. */
+    if (unlikely(ctx->totalSize > p->maxRawSize || numBytesRq > p->maxRawSize - ctx->totalSize) &&
         !(p->rehandle.enabled && p->currOpcode != RDB_OPCODE_MODULE_AUX)) {
         RDB_reportError(p, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY, "Maximum raw length exceeded for key (len=%zu)",
                         ctx->totalSize + numBytesRq);
@@ -2098,13 +2121,18 @@ static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq) {
      * 256mb, or x1.2 above it. With 96 entries for bulkArray, it is sufficient
      * for at least 100TB */
     size_t len = (currBuff->len > numBytesRq) ? currBuff->len : numBytesRq;
-    float factor = likely(len < (1<<20)) ? 2 : (len < (1<<28)) ? 1.5 : 1.2;
-    size_t nextBufSize = (size_t) len * factor;
+    size_t nextBufSize = likely(len < (1<<20)) ? len * 2 : (len < (1<<28)) ? len + len / 2 : len + len / 5;
+    if (nextBufSize < numBytesRq) nextBufSize = numBytesRq;
 
     ++(ctx->curBulkIndex);
     ++currBuff;
 
     bulkUnmanagedAlloc(p, nextBufSize, UNMNG_RQ_ALLOC_APP_BULK, NULL, currBuff);
+    if (unlikely(currBuff->ref == NULL)) {
+        --(ctx->curBulkIndex);
+        RDB_reportError(p, RDB_ERR_FAIL_ALLOC, "aggMakeRoom(): failed allocating %zu bytes", nextBufSize);
+        return RDB_STATUS_ERROR;
+    }
     ctx->at = ctx->bulkArray[ctx->curBulkIndex].ref;
     return RDB_STATUS_OK;
 }

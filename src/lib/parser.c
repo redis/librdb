@@ -4052,12 +4052,24 @@ RdbStatus rdbLoadLen(RdbParser *p, int *isencoded, uint64_t *lenptr, unsigned ch
     return RDB_STATUS_OK;
 }
 
+/* A string length comes as is from the RDB file, up to 2^64-1. Refuse what
+ * cannot be allocated before it is narrowed to size_t or reaches a reader */
+static inline RdbStatus rdbCheckStringLen(RdbParser *p, uint64_t len, const char *what) {
+    if (unlikely(len > BULK_MAX_LEN)) {
+        RDB_reportError(p, RDB_ERR_FAIL_ALLOC, "Invalid %s length: %" PRIu64, what, len);
+        return RDB_STATUS_ERROR;
+    }
+    return RDB_STATUS_OK;
+}
+
 RdbStatus rdbLoadLzfString(RdbParser *p, AllocTypeRq type, char *refBuf, BulkInfo **binfo) {
     BulkInfo *binfoComp;
     uint64_t len, clen;
 
     IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &clen, NULL, NULL));
     IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &len, NULL, NULL));
+    IF_NOT_OK_RETURN(rdbCheckStringLen(p, clen, "LZF compressed string"));
+    IF_NOT_OK_RETURN(rdbCheckStringLen(p, len, "LZF uncompressed string"));
 
     /* Load the compressed representation */
     IF_NOT_OK_RETURN(rdbLoad(p, clen, RQ_ALLOC, NULL, &binfoComp));
@@ -4099,6 +4111,7 @@ RdbStatus rdbLoadString(RdbParser *p, AllocTypeRq type, char *refBuf, BulkInfo *
         }
     }
 
+    IF_NOT_OK_RETURN(rdbCheckStringLen(p, len, "string"));
     return rdbLoad(p, len, type, refBuf, binfo);
 }
 
