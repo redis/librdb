@@ -411,6 +411,32 @@ static void test_r2j_zset_zl_raw(void **state) {
     testRdbToJsonCommon(DUMP_FOLDER("zset_zl_v6.rdb"), DUMP_FOLDER("zset_zl_v6_raw.json"), &r2jConf);
 }
 
+/* A sorted set is saved as [member][score] pairs. Hand-crafted ones of three
+ * items, whose last member has no score, are rejected at struct and data levels */
+static void test_r2j_zset_corrupt_odd_items(void **state) {
+    UNUSED(state);
+    struct { const char *rdbfile; RdbRes err; } fixtures[] = {
+        {DUMP_FOLDER("zset_lp_corrupt_odd_v11.rdb"), RDB_ERR_ZSET_LP_INTEG_CHECK},
+        {DUMP_FOLDER("zset_zl_corrupt_odd_v6.rdb"),  RDB_ERR_ZSET_ZL_INTEG_CHECK},
+    };
+
+    for (unsigned i = 0 ; i < sizeof(fixtures)/sizeof(fixtures[0]) ; ++i) {
+        for (int lvl = RDB_LEVEL_STRUCT ; lvl <= RDB_LEVEL_DATA ; ++lvl) {
+            RdbStatus status;
+            RdbParser *p = RDB_createParserRdb(NULL);
+            RDB_setLogLevel(p, RDB_LOG_ERR);
+            RDB_setLogger(p, dummyLogger);
+            assert_non_null(RDBX_createReaderFile(p, fixtures[i].rdbfile));
+            RdbxToJsonConf conf = DEF_CONF(lvl);
+            assert_non_null(RDBX_createHandlersToJson(p, TMP_FOLDER("zset_corrupt.json"), &conf));
+            while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
+            assert_int_equal(status, RDB_STATUS_ERROR);
+            assert_int_equal(RDB_getErrorCode(p), fixtures[i].err);
+            RDB_deleteParser(p);
+        }
+    }
+}
+
 static void test_r2j_quicklist_data(void **state) {
     UNUSED(state);
     RdbxToJsonConf r2jConf = DEF_CONF(RDB_LEVEL_DATA);
@@ -975,6 +1001,7 @@ int group_rdb_to_json(void) {
         cmocka_unit_test(test_r2j_zset_zl_data),
         cmocka_unit_test(test_r2j_zset_zl_struct),
         cmocka_unit_test(test_r2j_zset_zl_raw),
+        cmocka_unit_test(test_r2j_zset_corrupt_odd_items),
 
         /* function */
         cmocka_unit_test(test_r2j_function),

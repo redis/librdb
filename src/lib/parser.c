@@ -1514,6 +1514,13 @@ static RdbStatus zsetZiplistItem(RdbParser *p, BulkInfo *ziplistBulk) {
         return RDB_STATUS_ERROR;
     }
 
+    /* [member][score] pairs */
+    if (unlikely(ziplistLen(ziplistBulk->ref) & 1)) {
+        RDB_reportError(p, RDB_ERR_ZSET_ZL_INTEG_CHECK,
+                        "zsetZiplistItem(): Ziplist integrity check failed. Uneven number of items.");
+        return RDB_STATUS_ERROR;
+    }
+
     if (p->elmCtx.key.handleByLevel == RDB_LEVEL_STRUCT) {
         registerAppBulkForNextCb(p, ziplistBulk);
         CALL_HANDLERS_CB(p, NOP, RDB_LEVEL_STRUCT, rdbStruct.handleZsetZL, ziplistBulk->ref);
@@ -2519,7 +2526,15 @@ RdbStatus elementZsetLP(RdbParser *p) {
         return RDB_STATUS_ERROR;
     }
 
-    p->elmCtx.key.numItemsHint = lpLength(listpackBulk->ref);
+    /* [member][score] pairs */
+    size_t items = lpLength(listpackBulk->ref);
+    if (unlikely((items % 2) != 0)) {
+        RDB_reportError(p, RDB_ERR_ZSET_LP_INTEG_CHECK,
+                        "elementZsetLP(): listpack has unexpected number of items.");
+        return RDB_STATUS_ERROR;
+    }
+
+    p->elmCtx.key.numItemsHint = items;
 
     if (p->elmCtx.key.handleByLevel == RDB_LEVEL_STRUCT) {
         registerAppBulkForNextCb(p, listpackBulk);
