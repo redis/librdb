@@ -183,7 +183,7 @@ RdbStatus elementRawList(RdbParser *p) {
         case ST_RAW_LIST_HEADER: {
             int headerLen = 0;
 
-            aggMakeRoom(p, 10); /* worse case 9 bytes for len */
+            IF_NOT_OK_RETURN(aggMakeRoom(p, 10)); /* worse case 9 bytes for len */
 
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &listCtx->numNodes,
                 (unsigned char *) rawCtx->at, &headerLen));
@@ -239,7 +239,7 @@ RdbStatus elementRawQuickList(RdbParser *p) {
         case ST_RAW_LIST_HEADER: {
             int headerLen = 0;
 
-            aggMakeRoom(p, 10); /* worse case 9 bytes for len */
+            IF_NOT_OK_RETURN(aggMakeRoom(p, 10)); /* worse case 9 bytes for len */
 
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &listCtx->numNodes,
                 (unsigned char *) rawCtx->at, &headerLen));
@@ -353,6 +353,14 @@ RdbStatus elementRawString(RdbParser *p) {
                             PRIu64 " (0x%" PRIx64 ")", strCtx->len, strCtx->len);
                         return RDB_STATUS_ERROR;
                 }
+            }
+
+            /* The length comes as is from the RDB file. Refuse it before it wraps the
+             * sizes computed below */
+            if (unlikely(strCtx->len > AGG_HARD_MAX)) {
+                RDB_reportError(p, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY,
+                                "elementRawString(): Invalid string length: %" PRIu64, strCtx->len);
+                return RDB_STATUS_ERROR;
             }
 
             /*** ENTER SAFE STATE ***/
@@ -513,7 +521,7 @@ RdbStatus elementRawHash(RdbParser *p) {
         case ST_RAW_HASH_HEADER:
             offset = processedBytes = 0;
 
-            aggMakeRoom(p, 8 /*optional*/ + LONG_STR_SIZE);
+            IF_NOT_OK_RETURN(aggMakeRoom(p, 8 /*optional*/ + LONG_STR_SIZE));
             if (p->currOpcode == RDB_TYPE_HASH_METADATA) {
                 /* Load min expiration time */
                 IF_NOT_OK_RETURN(rdbLoad(p, 8, RQ_ALLOC_REF, rawCtx->at, &binfo));
@@ -538,7 +546,7 @@ RdbStatus elementRawHash(RdbParser *p) {
         case ST_RAW_HASH_READ_NEXT_EXPIRE:
             if (p->parsingElement == PE_RAW_HASH_META) {
                 processedBytes = 0;
-                aggMakeRoom(p, 32);
+                IF_NOT_OK_RETURN(aggMakeRoom(p, 32));
                 IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &expireAt,
                                             (unsigned char *) rawCtx->at,
                                             &processedBytes));
@@ -626,7 +634,7 @@ RdbStatus elementRawSet(RdbParser *p) {
             int offset = 0, headerLen = 0;
             BulkInfo *binfo;
 
-            aggMakeRoom(p, 8 /*optional*/ + 10); /* worse case 9 bytes for len */
+            IF_NOT_OK_RETURN(aggMakeRoom(p, 8 /*optional*/ + 10)); /* worse case 9 bytes for len */
 
             if (p->currOpcode == RDB_TYPE_SET_METADATA) {
                 /* Load min expiration time (RDB_TYPE_SET_METADATA, v17) */
@@ -651,7 +659,7 @@ RdbStatus elementRawSet(RdbParser *p) {
             if (p->parsingElement == PE_RAW_SET_META) {
                 uint64_t expireAt;
                 int processedBytes = 0;
-                aggMakeRoom(p, 10);
+                IF_NOT_OK_RETURN(aggMakeRoom(p, 10));
                 IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &expireAt,
                                             (unsigned char *) rawCtx->at,
                                             &processedBytes));
@@ -708,7 +716,7 @@ RdbStatus elementRawZset(RdbParser *p) {
         case ST_RAW_ZSET_HEADER: {
             int headerLen = 0;
 
-            aggMakeRoom(p, 10); /* worse case 9 bytes for len */
+            IF_NOT_OK_RETURN(aggMakeRoom(p, 10)); /* worse case 9 bytes for len */
 
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &zsetCtx->numItems,
                                         (unsigned char *) rawCtx->at, &headerLen));
@@ -784,7 +792,7 @@ RdbStatus elementRawModule(RdbParser *p) {
 
                 if (p->currOpcode == RDB_TYPE_MODULE_2) {
                     uint64_t moduleid;
-                    aggMakeRoom(p, 32);
+                    IF_NOT_OK_RETURN(aggMakeRoom(p, 32));
                     IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &moduleid, (unsigned char *) rawCtx->at, &len));
                     /*** ENTER SAFE STATE ***/
                     IF_NOT_OK_RETURN(cbHandleBegin(p, DATA_SIZE_UNKNOWN_AHEAD));
@@ -931,7 +939,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
 
         case ST_READ_NUM_LP: {
                 int headerLen = 0;
-                aggMakeRoom(p, 10); /* worse case 9 bytes for written */
+                IF_NOT_OK_RETURN(aggMakeRoom(p, 10)); /* worse case 9 bytes for written */
                 IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &streamCtx->lpLeft,
                                             (unsigned char *) rawCtx->at, &headerLen));
                 /*** ENTER SAFE STATE ***/
@@ -974,7 +982,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
         case ST_LOAD_METADATA: {
                 uint64_t dummyVal;
 
-                aggMakeRoom(p, LONG_STR_SIZE * 9);
+                IF_NOT_OK_RETURN(aggMakeRoom(p, LONG_STR_SIZE * 9));
 
                 /* Load total number of items inside the stream. */
                 int written = 0;
@@ -1031,7 +1039,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
 
                 /* return from sub-element string parsing */
                 subElementCallEnd(p, (char **) &cgName, &cgNameLen);
-                aggMakeRoom(p, LONG_STR_SIZE * 4);
+                IF_NOT_OK_RETURN(aggMakeRoom(p, LONG_STR_SIZE * 4));
 
                 /* read consumer-group lastid */
                 IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &dummyVal, (unsigned char *) (rawCtx->at + written), &written));
@@ -1138,7 +1146,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
 
         case ST_LOAD_NACK_ZONE_COUNT: { /* NACK zone for RDB_TYPE_STREAM_LISTPACKS_5 (v14+) */
             int written = 0;
-            aggMakeRoom(p, LONG_STR_SIZE);
+            IF_NOT_OK_RETURN(aggMakeRoom(p, LONG_STR_SIZE));
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &streamCtx->nackedLeft,
                                         (unsigned char *) rawCtx->at, &written));
             /*** ENTER SAFE STATE ***/
@@ -1170,7 +1178,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
         case ST_LOAD_IDMP_CONFIG: { /* IDMP states for RDB_TYPE_STREAM_LISTPACKS_4 */
             int written = 0;
             uint64_t dummyVal;
-            aggMakeRoom(p, LONG_STR_SIZE * 3);
+            IF_NOT_OK_RETURN(aggMakeRoom(p, LONG_STR_SIZE * 3));
 
             /* Load IDMP duration (in seconds) */
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &dummyVal, (unsigned char *) (rawCtx->at + written), &written));
@@ -1197,7 +1205,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
             int written = 0;
 
             subElementCallEnd(p, (char **) &pidUnused, &pidLen);
-            aggMakeRoom(p, LONG_STR_SIZE);
+            IF_NOT_OK_RETURN(aggMakeRoom(p, LONG_STR_SIZE));
 
             /* Load number of entries for this producer */
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &streamCtx->idmpEntriesLeft,
@@ -1226,7 +1234,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
             uint64_t dummyVal;
 
             subElementCallEnd(p, (char **) &iidUnused, &iidLenUnused);
-            aggMakeRoom(p, LONG_STR_SIZE * 2);
+            IF_NOT_OK_RETURN(aggMakeRoom(p, LONG_STR_SIZE * 2));
 
             /* Load the associated stream ID (ms + seq) */
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &dummyVal, (unsigned char *) (rawCtx->at + written), &written));
@@ -1252,7 +1260,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
         case ST_LOAD_IDMP_STATS: {
             int written = 0;
             uint64_t dummyVal;
-            aggMakeRoom(p, LONG_STR_SIZE * 2);
+            IF_NOT_OK_RETURN(aggMakeRoom(p, LONG_STR_SIZE * 2));
 
             /* Load all-time count of IIDs added */
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &dummyVal, (unsigned char *) (rawCtx->at + written), &written));
@@ -1700,7 +1708,7 @@ RdbStatus elementRawHashTmplSelfContained(RdbParser *p) {
             /* Reserve room for both length words up front so the two reads stay
              * contiguous. Status safely ignored: first bulk surely has room, and
              * a maxRawSize failure is re-caught by the next checked call. */
-            aggMakeRoom(p, 18); /* worst case 9 bytes each for fmt + count */
+            IF_NOT_OK_RETURN(aggMakeRoom(p, 18)); /* worst case 9 bytes each for fmt + count */
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &fmt, (unsigned char *) rawCtx->at, &hdrLen));
 
             if (fmt == 1) {
@@ -2095,6 +2103,12 @@ static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq) {
     RawContext *ctx = &p->rawCtx;
     BulkInfo *currBuff = ctx->bulkArray + ctx->curBulkIndex;
     size_t freeRoomLeft = currBuff->len - currBuff->written;
+
+    /* Never expected. Otherwise `freeRoomLeft` wraps and any request looks satisfied */
+    if (unlikely(currBuff->written > currBuff->len)) {
+        RDB_reportError(p, RDB_ERR_GENERAL, "aggMakeRoom(): aggregated buffer overrun");
+        return RDB_STATUS_ERROR;
+    }
 
     /* Hard ceiling, regardless of maxRawSize and rehandle. A file-controlled length must
      * never wrap the arithmetic here, or in the allocators (len+1, header+len). */

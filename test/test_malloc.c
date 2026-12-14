@@ -92,17 +92,21 @@ static void test_string_len_alloc_failure(void **state) {
     UNUSED(state);
     static const struct {
         const char *file;
-        int minLevel;  /* values at raw level take another path (aggregated buffers) */
+        RdbRes rawErr;  /* A string value at raw level takes another path (aggregated
+                         * buffers) and fails with another error. 0 to skip that level */
     } fixtures[] = {
-        {"string_len_overflow_aux_key_v12.rdb",  RDB_LEVEL_RAW},    /* aux key of 2^64-1 */
-        {"string_len_overflow_aux_val_v12.rdb",  RDB_LEVEL_RAW},    /* aux value of 2^64-1 */
-        {"string_len_overflow_key_v12.rdb",      RDB_LEVEL_RAW},    /* key of 2^64-1 */
-        {"string_len_overflow_val_v12.rdb",      RDB_LEVEL_STRUCT}, /* value of 2^64-1. Wraps on string termination */
-        {"string_len_overflow_hdr_val_v12.rdb",  RDB_LEVEL_STRUCT}, /* value of 2^64-2. Wraps on heap header */
-        {"string_len_overflow_lzf_clen_v12.rdb", RDB_LEVEL_STRUCT}, /* LZF compressed length of 2^64-1 */
-        {"string_len_overflow_lzf_ulen_v12.rdb", RDB_LEVEL_STRUCT}, /* LZF uncompressed length of 2^64-1 */
-        {"string_len_huge_val_v12.rdb",          RDB_LEVEL_STRUCT}, /* value of 2^40. Allocator returns NULL */
-        {"string_len_huge_lzf_ulen_v12.rdb",     RDB_LEVEL_STRUCT}, /* LZF uncompressed length of 2^40 */
+        {"string_len_overflow_aux_key_v12.rdb",  RDB_ERR_FAIL_ALLOC}, /* aux key of 2^64-1 */
+        {"string_len_overflow_aux_val_v12.rdb",  RDB_ERR_FAIL_ALLOC}, /* aux value of 2^64-1 */
+        {"string_len_overflow_key_v12.rdb",      RDB_ERR_FAIL_ALLOC}, /* key of 2^64-1 */
+        /* value of 2^64-1. Wraps on string termination */
+        {"string_len_overflow_val_v12.rdb",      RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY},
+        /* value of 2^64-2. Wraps on heap header */
+        {"string_len_overflow_hdr_val_v12.rdb",  RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY},
+        /* LZF compressed length of 2^64-1 */
+        {"string_len_overflow_lzf_clen_v12.rdb", RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY},
+        {"string_len_overflow_lzf_ulen_v12.rdb", 0}, /* LZF uncompressed length of 2^64-1 */
+        {"string_len_huge_val_v12.rdb",          0}, /* value of 2^40. Allocator returns NULL */
+        {"string_len_huge_lzf_ulen_v12.rdb",     0}, /* LZF uncompressed length of 2^40 */
     };
 
     for (unsigned i = 0 ; i < sizeof(fixtures)/sizeof(fixtures[0]) ; ++i) {
@@ -112,7 +116,8 @@ static void test_string_len_alloc_failure(void **state) {
         unsigned char *buffer = (unsigned char *) readFile(rdbfile, &bufLen, NULL);
 
         for (int bulkAllocType = 0 ; bulkAllocType < RDB_BULK_ALLOC_MAX ; ++bulkAllocType) {
-            for (int lvl = fixtures[i].minLevel ; lvl <= RDB_LEVEL_DATA ; ++lvl) {
+            for (int lvl = fixtures[i].rawErr ? RDB_LEVEL_RAW : RDB_LEVEL_STRUCT ; lvl <= RDB_LEVEL_DATA ; ++lvl) {
+                RdbRes expErr = (lvl == RDB_LEVEL_RAW) ? fixtures[i].rawErr : RDB_ERR_FAIL_ALLOC;
                 for (int useBuff = 0 ; useBuff <= 1 ; ++useBuff) {
                     RdbStatus status;
                     RdbMemAlloc mem = {limMalloc, limRealloc, xfree, bulkAllocType,
@@ -135,7 +140,7 @@ static void test_string_len_alloc_failure(void **state) {
                         while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
                     }
 
-                    ASSERT_TRUE(status == RDB_STATUS_ERROR && RDB_getErrorCode(p) == RDB_ERR_FAIL_ALLOC,
+                    ASSERT_TRUE(status == RDB_STATUS_ERROR && RDB_getErrorCode(p) == expErr,
                                 "%s (bulkAllocType=%d, level=%d, parseBuff=%d): status=%d, error=%d",
                                 fixtures[i].file, bulkAllocType, lvl, useBuff, status, RDB_getErrorCode(p));
                     RDB_deleteParser(p);
