@@ -1,3 +1,14 @@
+## [Unreleased]
+
+### Bug Fixes
+- **Crash on a corrupt sorted set of an odd number of items**: a listpack or
+  ziplist encoded sorted set is saved as `[member][score]` pairs. One whose last
+  member has no score passed the integrity check, and parsing it at DATA level
+  read a score that isn't there: an assertion failure for a listpack, a
+  segmentation fault for a ziplist. Such a key now fails at STRUCT and DATA levels
+  with `RDB_ERR_ZSET_LP_INTEG_CHECK` or `RDB_ERR_ZSET_ZL_INTEG_CHECK`, the way a
+  hash of an uneven number of items already does.
+
 ## [3.0.0] - 2026-12-01
 
 ### Breaking Changes
