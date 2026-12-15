@@ -337,6 +337,7 @@ typedef struct {
     uint64_t cgroupsLeft;
     uint64_t globPelLeft; /* global pending entries left to read */
     uint64_t consumersLeft;
+    uint64_t consPelSize; /* number of pending IDs of current consumer */
     uint64_t nackedLeft; /* NACKs remaining (RDB_TYPE_STREAM_LISTPACKS_5, v14+). */
     /* IDMP (Idempotent Message Producer) fields for RDB_TYPE_STREAM_LISTPACKS_4 */
     uint64_t idmpProducersLeft;
@@ -639,7 +640,7 @@ RdbStatus allocFromCache(RdbParser *p,
 void parserRawInit(RdbParser *p);
 void parserRawRelease(RdbParser *p);
 RdbStatus newRawKey(RdbParser *p);
-void clearKeyMetaFromAgg(RdbParser *p);
+RdbStatus clearKeyMetaFromAgg(RdbParser *p);
 RdbStatus rehandleKeyRawToData(RdbParser *p);   /* switch current key from RAW to DATA level */
 void rehandleReplayDone(RdbParser *p);    /* replay is over. Release aggregated bulks */
 
