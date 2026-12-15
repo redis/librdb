@@ -919,7 +919,8 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
         ST_LOAD_GLOBAL_PEL,                /*   Load CG's global PEL (Pending Entries List)                            */
         ST_LOAD_NUM_CONSUMERS,             /*   Load number of consumers of current CG                                 */
         ST_LOAD_NEXT_CONSUMER,             /*     Load next consumer                                                   */
-        ST_LOAD_NEXT_CONSUMER_STR_RETURN,  /*     Complete loading consumer name. Load consumer PEL.                   */
+        ST_LOAD_NEXT_CONSUMER_STR_RETURN,  /*     Complete loading consumer name. Load consumer PEL size.              */
+        ST_LOAD_CONSUMER_PEL,              /*     Load consumer PEL                                                    */
         /* NACK zone states for RDB_TYPE_STREAM_LISTPACKS_5 (v14+) */
         ST_LOAD_NACK_ZONE_COUNT,           /*   Load NACK zone entry count (per CG)                                    */
         ST_LOAD_NACK_ZONE_BODY,            /*     Load NACK zone body (count * 16 bytes)                               */
@@ -1112,7 +1113,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
         case ST_LOAD_NEXT_CONSUMER_STR_RETURN: {
             size_t consNameLen;
             unsigned char *consName;
-            uint64_t consPelSize, consLen = 0;
+            uint64_t consLen = 0;
             BulkInfo *binfo;
             int written = 0;
 
@@ -1128,21 +1129,33 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
                 consLen += 8;
             }
             /* load consumer PEL consNameLen */
-            IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &consPelSize, (unsigned char *) rawCtx->at + consLen, &written));
+            IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &streamCtx->consPelLeft,
+                                        (unsigned char *) rawCtx->at + consLen, &written));
             consLen += written;
-
-            IF_NOT_OK_RETURN(aggMakeRoom(p, consPelSize * sizeof(RdbStreamID)));
-
-            /* load consumer PELs */
-            IF_NOT_OK_RETURN(rdbLoad(p, consPelSize * sizeof(RdbStreamID), RQ_ALLOC_REF, rawCtx->at + consLen, &binfo));
-            consLen += consPelSize * sizeof(RdbStreamID);
 
             /*** ENTER SAFE STATE (no rdb read) ***/
 
             IF_NOT_OK_RETURN(aggUpdateWritten(p, consLen));
 
+            /* Advance state before falling through. The PEL size comes as is from the
+             * RDB file, so load one ID at a time rather than making room for all of
+             * them at once */
+            updateElementState(p, ST_LOAD_CONSUMER_PEL, 0);
+        } /* fall-thru */
+
+        case ST_LOAD_CONSUMER_PEL:
+            while (streamCtx->consPelLeft) {
+                BulkInfo *binfo;
+                IF_NOT_OK_RETURN(aggMakeRoom(p, sizeof(RdbStreamID)));
+                IF_NOT_OK_RETURN(rdbLoad(p, sizeof(RdbStreamID), RQ_ALLOC_REF, rawCtx->at, &binfo));
+
+                /*** ENTER SAFE STATE ***/
+
+                IF_NOT_OK_RETURN(aggUpdateWritten(p, sizeof(RdbStreamID)));
+                streamCtx->consPelLeft--;
+                updateElementState(p, ST_LOAD_CONSUMER_PEL, 0);
+            }
             return updateElementState(p, ST_LOAD_NEXT_CONSUMER, 0);
-        }
 
         case ST_LOAD_NACK_ZONE_COUNT: { /* NACK zone for RDB_TYPE_STREAM_LISTPACKS_5 (v14+) */
             int written = 0;
