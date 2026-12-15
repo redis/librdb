@@ -151,11 +151,125 @@ static void test_string_len_alloc_failure(void **state) {
     }
 }
 
+/* Raw handlers that only count the payload */
+static size_t rawPayloadLen;
+static RdbRes rawFragCb(RdbParser *p, void *userData, RdbBulk frag) {
+    UNUSED(userData);
+    rawPayloadLen += RDB_bulkLen(p, frag);
+    return RDB_OK;
+}
+
+/* Allocators that fail on a chosen call. Armed only around the parsing. The library
+ * allocates bulks on the heap with the same malloc() that serves its internal structures,
+ * and only failure of the former is handled. Tell them apart by size: the bulks of the
+ * tested file are tiny */
+#define TINY_BULK_MAX 8
+static int failMallocAt, failBulkAt; /* fail the Nth call (0 = never) */
+static int numMalloc, numBulk;
+static void *nthMalloc(size_t size) {
+    if (size > TINY_BULK_MAX) return xmalloc(size);
+    return (++numMalloc == failMallocAt) ? NULL : xmalloc(size);
+}
+static void *nthBulkMalloc(size_t size) { return (++numBulk == failBulkAt) ? NULL : xmalloc(size); }
+
+static RdbStatus parseRawNthAllocFails(const char *rdbfile, int bulkAllocType, int mallocAt, int bulkAt, RdbRes *err) {
+    RdbHandlersRawCallbacks cb = { .handleFrag = rawFragCb };
+    RdbMemAlloc mem = {nthMalloc, xrealloc, xfree, bulkAllocType, {nthBulkMalloc, xclone, xfree}};
+    RdbStatus status;
+
+    failMallocAt = failBulkAt = 0;
+    RdbParser *p = RDB_createParserRdb(&mem);
+    RDB_setLogLevel(p, RDB_LOG_ERR);
+    RDB_setLogger(p, dummyLogger);
+    assert_non_null(RDBX_createReaderFile(p, rdbfile));
+    assert_non_null(RDB_createHandlersRaw(p, &cb, NULL, NULL));
+
+    numMalloc = numBulk = 0;
+    failMallocAt = mallocAt;
+    failBulkAt = bulkAt;
+    while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
+    failMallocAt = failBulkAt = 0;
+
+    *err = RDB_getErrorCode(p);
+    RDB_deleteParser(p);
+    return status;
+}
+
+/* A failure of a small allocation, of any of the bulks that raw level allocates along the
+ * way (first aggregation buffer, decoded integer of a sub-element, ...), ends up with
+ * an error rather than a NULL dereference */
+static void test_raw_small_alloc_failure(void **state) {
+    UNUSED(state);
+    const char *rdbfile = "./test/dumps/list_int_enc_v12.rdb"; /* list with an integer encoded item */
+
+    for (int bulkAllocType = 0 ; bulkAllocType < RDB_BULK_ALLOC_MAX ; ++bulkAllocType) {
+        RdbRes err;
+        int totalMalloc, totalBulk;
+
+        /* count the allocations of a successful parsing */
+        assert_int_equal(RDB_STATUS_OK, parseRawNthAllocFails(rdbfile, bulkAllocType, 0, 0, &err));
+        totalMalloc = numMalloc;
+        totalBulk = numBulk;
+
+        for (int useBulk = 0 ; useBulk <= 1 ; ++useBulk) {
+            for (int n = 1 ; n <= (useBulk ? totalBulk : totalMalloc) ; ++n) {
+                RdbStatus status = parseRawNthAllocFails(rdbfile, bulkAllocType,
+                                                         useBulk ? 0 : n, useBulk ? n : 0, &err);
+                ASSERT_TRUE(status == RDB_STATUS_ERROR && err == RDB_ERR_FAIL_ALLOC,
+                            "bulkAllocType=%d, %s #%d: status=%d, error=%d",
+                            bulkAllocType, useBulk ? "bulk malloc" : "malloc", n, status, err);
+            }
+        }
+    }
+}
+
+/* RDB_setMaxRawSize() counts the bytes of the key, not the worst-case room that the
+ * parser reserves along the way for headers and lengths */
+static void test_max_raw_size_exact(void **state) {
+    UNUSED(state);
+    const char *files[] = { "./test/dumps/stream_consumer_pel_boundary_v15.rdb",
+                            "./test/dumps/list_int_enc_v12.rdb" };
+
+    for (unsigned i = 0 ; i < sizeof(files)/sizeof(files[0]) ; ++i) {
+        size_t rawLen = 0;
+        /* first round without a limit, to learn the raw size of the (single) key */
+        for (int round = 0 ; round < 3 ; ++round) {
+            RdbHandlersRawCallbacks cb = { .handleFrag = rawFragCb };
+            RdbStatus status;
+            RdbParser *p = RDB_createParserRdb(NULL);
+            RDB_setLogLevel(p, RDB_LOG_ERR);
+            RDB_setLogger(p, dummyLogger);
+            assert_non_null(RDBX_createReaderFile(p, files[i]));
+            assert_non_null(RDB_createHandlersRaw(p, &cb, NULL, NULL));
+            if (round == 1) RDB_setMaxRawSize(p, rawLen);     /* exact fit */
+            if (round == 2) RDB_setMaxRawSize(p, rawLen - 1); /* one byte short */
+
+            rawPayloadLen = 0;
+            while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
+
+            if (round == 2) {
+                ASSERT_TRUE(status == RDB_STATUS_ERROR &&
+                            RDB_getErrorCode(p) == RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY,
+                            "%s: limit=%zu status=%d, error=%d", files[i], rawLen - 1, status, RDB_getErrorCode(p));
+            } else {
+                ASSERT_TRUE(status == RDB_STATUS_OK, "%s: round=%d status=%d, error=%d",
+                            files[i], round, status, RDB_getErrorCode(p));
+                if (round == 0) rawLen = rawPayloadLen;
+                assert_int_equal(rawLen, rawPayloadLen);
+            }
+            RDB_deleteParser(p);
+        }
+        assert_true(rawLen > 1);
+    }
+}
+
 /*************************** group_rdb_to_json *******************************/
 int group_mem_management(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_extern_alloc),
         cmocka_unit_test(test_string_len_alloc_failure),
+        cmocka_unit_test(test_raw_small_alloc_failure),
+        cmocka_unit_test(test_max_raw_size_exact),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

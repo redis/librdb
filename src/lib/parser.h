@@ -640,7 +640,7 @@ RdbStatus allocFromCache(RdbParser *p,
 void parserRawInit(RdbParser *p);
 void parserRawRelease(RdbParser *p);
 RdbStatus newRawKey(RdbParser *p);
-void clearKeyMetaFromAgg(RdbParser *p);
+RdbStatus clearKeyMetaFromAgg(RdbParser *p);
 RdbStatus rehandleKeyRawToData(RdbParser *p);   /* switch current key from RAW to DATA level */
 void rehandleReplayDone(RdbParser *p);    /* replay is over. Release aggregated bulks */
 

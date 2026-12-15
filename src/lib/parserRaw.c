@@ -23,6 +23,9 @@
 /* Upper bound for any single aggregated request or LZF uncompressed length. Leaves room
  * for the +1 terminator, bulk header and buffer growth without wrapping size_t. */
 #define AGG_HARD_MAX (SIZE_MAX / 4)
+
+/* Largest worst-case reservation made by aggMakeRoom() callers (headers, lengths) */
+#define AGG_MAX_RESERVE 256
 #define DATA_SIZE_UNKNOWN_AHEAD 0
 
 #define RAW_AGG_MAX_NUM_BULKS 96
@@ -36,9 +39,9 @@ static inline RdbStatus cbHandleEnd(RdbParser *p);
 /* Aggregator of bulks for raw data until read entire key */
 static RdbStatus aggWriteRawString(RdbParser *p, const unsigned char *s, size_t len);
 static RdbStatus aggWriteTmplHeader(RdbParser *p, HashTemplate *t, int selfContainedType);
-static inline void aggReset(RdbParser *p); /* On new key or start of aux-module */
+static inline RdbStatus aggReset(RdbParser *p); /* On new key or start of aux-module */
 static inline void aggFlushBulks(RdbParser *p);
-static inline void aggAllocFirstBulk(RdbParser *p);
+static inline RdbStatus aggAllocFirstBulk(RdbParser *p);
 static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq);
 static RdbStatus aggUpdateWritten(RdbParser *p, size_t bytesWritten);
 static RdbStatus rehandleNotify(RdbParser *p, size_t size);
@@ -132,7 +135,7 @@ RdbStatus newRawKey(RdbParser *p) {
         IF_NOT_OK_RETURN(aggUpdateWritten(p, 1));
     } else {
         /* write type of 1 byte. No need to call aggMakeRoom(). First bulk is empty. */
-        aggReset(p);
+        IF_NOT_OK_RETURN(aggReset(p));
         p->rawCtx.at[0] = p->currOpcode;
         IF_NOT_OK_RETURN(aggUpdateWritten(p, 1));
     }
@@ -147,8 +150,8 @@ RdbStatus newRawKey(RdbParser *p) {
 }
 
 /* Only used by elementNewKey() when Key metadata already in agg to silently discard it */
-void clearKeyMetaFromAgg(RdbParser *p) {
-    aggReset(p);
+RdbStatus clearKeyMetaFromAgg(RdbParser *p) {
+    return aggReset(p);
 }
 
 /*** Parsing Elements ***/
@@ -452,6 +455,11 @@ RdbStatus elementRawString(RdbParser *p) {
                 int strLen = ll2string(buf, sizeof(buf), val);
 
                 bulkUnmanagedAlloc(p, strLen, UNMNG_RQ_ALLOC, NULL, &binfoDec);
+                if (unlikely(binfoDec.ref == NULL)) {
+                    RDB_reportError(p, RDB_ERR_FAIL_ALLOC,
+                                    "elementRawString(): failed allocating %d bytes", strLen);
+                    return RDB_STATUS_ERROR;
+                }
                 memcpy(binfoDec.ref, buf, strLen);
                 return subElementReturn(p, &binfoDec);
             }
@@ -803,7 +811,7 @@ RdbStatus elementRawModule(RdbParser *p) {
                     assert(p->currOpcode == RDB_OPCODE_MODULE_AUX);
 
                     /* Init Aggregator of bulks here since no new-key precedes module aux */
-                    aggReset(p);
+                    IF_NOT_OK_RETURN(aggReset(p));
                     updateElementState(p, ST_AUX_START, 0);
                 }
             } /* fall-thru - only for of RDB_TYPE_MODULE_AUX */
@@ -1335,7 +1343,7 @@ RdbStatus elementRawKeyMeta(RdbParser *p) {
                  * key's raw data when cbHandleBegin is called for that key.
                  * Set aggType to AGG_TYPE_ENTIRE_DATA so that sub-element calls
                  * to cbHandleBegin (e.g., from elementRawString) are ignored. */
-                aggReset(p);
+                IF_NOT_OK_RETURN(aggReset(p));
                 rawCtx->aggType = AGG_TYPE_ENTIRE_DATA;
                 rawCtx->at[0] = (char) RDB_OPCODE_KEY_META;
                 IF_NOT_OK_RETURN(aggUpdateWritten(p, 1));
@@ -1728,8 +1736,7 @@ RdbStatus elementRawHashTmplSelfContained(RdbParser *p) {
             int hdrLen = 0, cntLen = 0;
 
             /* Reserve room for both length words up front so the two reads stay
-             * contiguous. Status safely ignored: first bulk surely has room, and
-             * a maxRawSize failure is re-caught by the next checked call. */
+             * contiguous. */
             IF_NOT_OK_RETURN(aggMakeRoom(p, 18)); /* worst case 9 bytes each for fmt + count */
             IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &fmt, (unsigned char *) rawCtx->at, &hdrLen));
 
@@ -2093,6 +2100,15 @@ static RdbStatus aggUpdateWritten(RdbParser *p, size_t bytesWritten) {
     p->rawCtx.totalSize += bytesWritten;
     ctx->bulkArray[ctx->curBulkIndex].written += bytesWritten;
 
+    /* maxRawSize is enforced here, on the bytes that were really written. aggMakeRoom()
+     * cannot do it for small requests, which are worst-case reservations. */
+    if (unlikely(ctx->totalSize > p->maxRawSize) &&
+        !(p->rehandle.enabled && p->currOpcode != RDB_OPCODE_MODULE_AUX)) {
+        RDB_reportError(p, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY,
+                        "Maximum raw length exceeded for key (len=%zu)", ctx->totalSize);
+        return RDB_STATUS_ERROR;
+    }
+
     /* Key (not entirely read) passed the max size. Notify, and if it is handed over then
      * abandon the current RAW parsing element (RDB_STATUS_REHANDLE is propagated to main
      * loop, that moves the key to DATA level, reading the rest of it directly from the
@@ -2115,7 +2131,7 @@ static RdbStatus aggUpdateWritten(RdbParser *p, size_t bytesWritten) {
             }
 
             aggFlushBulks(p);
-            aggAllocFirstBulk(p);
+            IF_NOT_OK_RETURN(aggAllocFirstBulk(p));
         }
     }
     return RDB_STATUS_OK;
@@ -2141,8 +2157,11 @@ static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq) {
     }
 
     /* If RDB_setRawKeyRehandle() was called, then a key isn't failed here. Once it exceeds
-     * the max size it is re-handled or failed by rehandleNotify(). Subtraction form, no wrap. */
-    if (unlikely(ctx->totalSize > p->maxRawSize || numBytesRq > p->maxRawSize - ctx->totalSize) &&
+     * the max size it is re-handled or failed by rehandleNotify(). Subtraction form, no wrap.
+     * A small request is a worst-case reservation (e.g. 9 bytes for a length that takes 1)
+     * and must not fail a key that fits. For those aggUpdateWritten() enforces the limit. */
+    if (unlikely(ctx->totalSize > p->maxRawSize ||
+                 (numBytesRq > AGG_MAX_RESERVE && numBytesRq > p->maxRawSize - ctx->totalSize)) &&
         !(p->rehandle.enabled && p->currOpcode != RDB_OPCODE_MODULE_AUX)) {
         RDB_reportError(p, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY, "Maximum raw length exceeded for key (len=%zu)",
                         ctx->totalSize + numBytesRq);
@@ -2173,10 +2192,10 @@ static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq) {
     return RDB_STATUS_OK;
 }
 
-static inline void aggReset(RdbParser *p) {
-    aggAllocFirstBulk(p);
+static inline RdbStatus aggReset(RdbParser *p) {
     p->rawCtx.aggType = AGG_TYPE_UNINIT;
     p->rawCtx.rehandleSize = SIZE_MAX;
+    return aggAllocFirstBulk(p);
 }
 
 static inline void aggFlushBulks(RdbParser *p) {
@@ -2187,7 +2206,7 @@ static inline void aggFlushBulks(RdbParser *p) {
         bulkUnmanagedFree(p, ctx->bulkArray + i);
 }
 
-static inline void aggAllocFirstBulk(RdbParser *p) {
+static inline RdbStatus aggAllocFirstBulk(RdbParser *p) {
     RawContext *ctx = &p->rawCtx;
 
     /* Allocate first bulk in bulkArray */
@@ -2217,6 +2236,13 @@ static inline void aggAllocFirstBulk(RdbParser *p) {
     ctx->at = ctx->bulkArray[0].ref;
     ctx->curBulkIndex = 0;
     ctx->totalSize = 0;
+
+    /* Only an external allocation can fail. The static buffer is just referenced */
+    if (unlikely(ctx->at == NULL)) {
+        RDB_reportError(p, RDB_ERR_FAIL_ALLOC, "aggAllocFirstBulk(): failed allocating first buffer");
+        return RDB_STATUS_ERROR;
+    }
+    return RDB_STATUS_OK;
 }
 
 void printAggAraryDbg(RdbParser *p) {

@@ -1700,7 +1700,7 @@ RdbStatus elementNewKey(RdbParser *p) {
         
         /* At struct/data level, discard previously aggregated key metadata 
          * bytes - they're only useful for raw level (RESTORE commands). */
-        clearKeyMetaFromAgg(p);
+        IF_NOT_OK_RETURN(clearKeyMetaFromAgg(p));
     }
     
     /* reset values for next key */
