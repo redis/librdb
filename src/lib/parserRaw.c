@@ -1129,7 +1129,7 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
                 consLen += 8;
             }
             /* load consumer PEL consNameLen */
-            IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &streamCtx->consPelLeft,
+            IF_NOT_OK_RETURN(rdbLoadLen(p, NULL, &streamCtx->consPelSize,
                                         (unsigned char *) rawCtx->at + consLen, &written));
             consLen += written;
 
@@ -1137,25 +1137,34 @@ RdbStatus elementRawStreamLP(RdbParser *p) {
 
             IF_NOT_OK_RETURN(aggUpdateWritten(p, consLen));
 
-            /* Advance state before falling through. The PEL size comes as is from the
-             * RDB file, so load one ID at a time rather than making room for all of
-             * them at once */
+            /* Advance state before falling through. The header is aggregated by now,
+             * so that the room made for the PEL is counted from where it is loaded */
             updateElementState(p, ST_LOAD_CONSUMER_PEL, 0);
         } /* fall-thru */
 
-        case ST_LOAD_CONSUMER_PEL:
-            while (streamCtx->consPelLeft) {
-                BulkInfo *binfo;
-                IF_NOT_OK_RETURN(aggMakeRoom(p, sizeof(RdbStreamID)));
-                IF_NOT_OK_RETURN(rdbLoad(p, sizeof(RdbStreamID), RQ_ALLOC_REF, rawCtx->at, &binfo));
+        case ST_LOAD_CONSUMER_PEL: {
+            BulkInfo *binfo;
+            size_t pelBytes;
 
-                /*** ENTER SAFE STATE ***/
+            /* The PEL size comes as is from the RDB file. Refuse it before it wraps */
+            if (unlikely(streamCtx->consPelSize > AGG_HARD_MAX / sizeof(RdbStreamID))) {
+                RDB_reportError(p, RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY,
+                                "elementRawStreamLP(): Invalid consumer PEL size: %" PRIu64,
+                                streamCtx->consPelSize);
+                return RDB_STATUS_ERROR;
+            }
+            pelBytes = (size_t) streamCtx->consPelSize * sizeof(RdbStreamID);
 
-                IF_NOT_OK_RETURN(aggUpdateWritten(p, sizeof(RdbStreamID)));
-                streamCtx->consPelLeft--;
-                updateElementState(p, ST_LOAD_CONSUMER_PEL, 0);
+            if (pelBytes) {
+                IF_NOT_OK_RETURN(aggMakeRoom(p, pelBytes));
+                IF_NOT_OK_RETURN(rdbLoad(p, pelBytes, RQ_ALLOC_REF, rawCtx->at, &binfo));
+
+                /*** ENTER SAFE STATE (no rdb read) ***/
+
+                IF_NOT_OK_RETURN(aggUpdateWritten(p, pelBytes));
             }
             return updateElementState(p, ST_LOAD_NEXT_CONSUMER, 0);
+        }
 
         case ST_LOAD_NACK_ZONE_COUNT: { /* NACK zone for RDB_TYPE_STREAM_LISTPACKS_5 (v14+) */
             int written = 0;
