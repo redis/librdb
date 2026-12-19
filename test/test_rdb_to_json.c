@@ -623,6 +623,32 @@ static void test_r2j_stream_empty_pel(void **state) {
     testRdbToJsonCommon(DUMP_FOLDER("stream_v12_empty_pel.rdb"), DUMP_FOLDER("stream_v12_empty_pel.json"), &r2jConf);
 }
 
+/* A stream listpack starts with [count][deleted][num-fields][fields...][0]
+ * followed by entries. Hand-craft one where num-fields claims 96 master fields
+ * although the listpack only holds a handful of entries. The listpack itself is
+ * structurally valid, but streamIteratorGetID() would walk past its end (NULL)
+ * while skipping the master fields. */
+static void test_r2j_stream_corrupt_master_fields(void **state) {
+    UNUSED(state);
+    for (int deep = 0 ; deep <= 1 ; ++deep) {
+        for (int lvl = RDB_LEVEL_STRUCT ; lvl <= RDB_LEVEL_DATA ; ++lvl) {
+            RdbStatus status;
+            RdbParser *p = RDB_createParserRdb(NULL);
+            RDB_setLogLevel(p, RDB_LOG_ERR);
+            RDB_setLogger(p, dummyLogger);
+            RDB_setDeepIntegCheck(p, deep);
+            assert_non_null(RDBX_createReaderFile(p,
+                DUMP_FOLDER("stream_lp_corrupt_master_fields_v14.rdb")));
+            RdbxToJsonConf conf = DEF_CONF(lvl);
+            assert_non_null(RDBX_createHandlersToJson(p, TMP_FOLDER("stream_corrupt.json"), &conf));
+            while ((status = RDB_parse(p)) == RDB_STATUS_WAIT_MORE_DATA);
+            assert_int_equal(status, RDB_STATUS_ERROR);
+            assert_int_equal(RDB_getErrorCode(p), RDB_ERR_STREAM_LP_INTEG_CHECK);
+            RDB_deleteParser(p);
+        }
+    }
+}
+
 /* RDB v14 array (RDB_TYPE_ARRAY) JSON emission. Each fixture exercises
  * a different code path of the schema in docs/rdb-v14-support-plan.md §6 T-4:
  *   - basic           : single-type elements, no insert_idx
@@ -1016,6 +1042,7 @@ int group_rdb_to_json(void) {
         cmocka_unit_test(test_r2j_stream_v13_idmp),
         cmocka_unit_test(test_r2j_stream_v14_xnack),
         cmocka_unit_test(test_r2j_stream_empty_pel),
+        cmocka_unit_test(test_r2j_stream_corrupt_master_fields),
 
         /* array (RDB_TYPE_ARRAY, v14+) */
         cmocka_unit_test(test_r2j_array_v14_basic),

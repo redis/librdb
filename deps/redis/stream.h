@@ -44,5 +44,6 @@ typedef struct streamIterator {
 int streamIteratorGetID(streamIterator *si, streamID *id, int64_t *numfields);
 void streamIteratorGetField(streamIterator *si, unsigned char **fieldptr, unsigned char **valueptr, int64_t *fieldlen, int64_t *valuelen);
 void streamIteratorStart(streamIterator *si, char *raxnodekey, unsigned char *listpack);
+int streamValidateListpackIntegrity(unsigned char *lp, size_t size, int deep);
 
 #endif //STREAM_H

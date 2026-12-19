@@ -2788,9 +2788,11 @@ RdbStatus elementStreamLP(RdbParser *p) {
 
                     IF_NOT_OK_RETURN(rdbUpgradeListpack(p, &binfoListPack));
 
-                    if (unlikely(!lpValidateIntegrity(binfoListPack->ref, binfoListPack->len,
-                                                      p->deepIntegCheck, NULL, 0)))
-                    {
+                    /* streamIteratorGetID() walks the master entry and each entry by
+                     * position and assumes their layout is consistent. Always run the
+                     * stream-specific deep validation, even when shallow integrity
+                     * checks were requested, to reject malformed stream listpacks. */
+                    if (unlikely(!streamValidateListpackIntegrity(binfoListPack->ref, binfoListPack->len, 1))) {
                         RDB_reportError(p, RDB_ERR_STREAM_LP_INTEG_CHECK,
                                         "elementStreamLP(): LISTPACK integrity check failed");
                         return RDB_STATUS_ERROR;
