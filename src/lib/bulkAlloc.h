@@ -56,12 +56,22 @@
  * yet by rdbLoad functions, then by registration to the pool it will be able to
  * load it safely with rdbLoad functions without worry from rollback flows.
  *
+ * Allocation failure: If `len` exceeds BULK_MAX_LEN or the allocator returns
+ * NULL, then the returned BulkInfo has `ref` set to NULL. bulkClone() returns
+ * NULL in that case.
  */
 
 #ifndef BULK_ALLOC_H
 #define BULK_ALLOC_H
 
+#include <stdint.h>
 #include "parser.h"
+
+/* Max length of a single bulk. An RDB file may declare any 64-bit length, so
+ * a bigger one is refused before it reaches the size arithmetic of the
+ * allocators (string termination, heap header). No real allocation can get
+ * near it, same as Redis that refuses to allocate SIZE_MAX/2 or more. */
+#define BULK_MAX_LEN ((SIZE_MAX / 2) - 64)
 
 /*** BulkPool ***/
 BulkPool *bulkPoolInit(RdbMemAlloc *mem);
