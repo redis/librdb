@@ -2193,6 +2193,9 @@ static RdbStatus aggMakeRoom(RdbParser *p, size_t numBytesRq) {
 }
 
 static inline RdbStatus aggReset(RdbParser *p) {
+    /* Release bulks that are still aggregated. That is, key-metadata (RDB v13+) of a key
+     * that is not handled at RAW level, or that was not followed by a key (corrupted) */
+    aggFlushBulks(p);
     p->rawCtx.aggType = AGG_TYPE_UNINIT;
     p->rawCtx.rehandleSize = SIZE_MAX;
     return aggAllocFirstBulk(p);

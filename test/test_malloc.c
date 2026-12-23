@@ -78,6 +78,92 @@ static void test_extern_alloc(void **state) {
     }
 }
 
+/* Write RDB (v13) of `numKeys` string keys. Each has key-metadata attached (opcode 243),
+ * of a single class that holds a string of `metaLen` bytes */
+static void writeRdbWithKeyMeta(const char *filename, int numKeys, size_t metaLen) {
+    static const unsigned char hdr[] = { 'R', 'E', 'D', 'I', 'S', '0', '0', '1', '3', 0xFE, 0x00 };
+    static const unsigned char eof[] = { 0xFF, 0, 0, 0, 0, 0, 0, 0, 0 };
+    /* opcode, numClasses, class-spec (4 bytes), module opcode STRING, string len (32bit) */
+    unsigned char meta[] = { 0xF3, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x80,
+                             (metaLen >> 24) & 0xFF, (metaLen >> 16) & 0xFF,
+                             (metaLen >> 8) & 0xFF, metaLen & 0xFF };
+
+    FILE *fp = fopen(filename, "wb");
+    assert_non_null(fp);
+    fwrite(hdr, 1, sizeof(hdr), fp);
+    for (int i = 0; i < numKeys; ++i) {
+        unsigned char key[] = { 0x00, 0x02, 'k', '0' + i, 0x01, 'v' }; /* type, key, value */
+        fwrite(meta, 1, sizeof(meta), fp);
+        for (size_t j = 0; j < metaLen; ++j) fputc('m', fp);
+        fputc(0x00, fp); /* module opcode EOF */
+        fwrite(key, 1, sizeof(key), fp);
+    }
+    fwrite(eof, 1, sizeof(eof), fp);
+    fclose(fp);
+}
+
+static RdbRes countKeysWithMeta(RdbParser *p, void *userData, RdbBulk key, RdbKeyInfo *info) {
+    UNUSED(p, key);
+    if (info->numMeta == 1) ++(*(int *) userData);
+    return RDB_OK;
+}
+
+/* Key-metadata (RDB v13+) is aggregated ahead of its key, as raw bytes, before the level
+ * that handles the key is known. If the key is not handled at RAW level, then it is
+ * discarded. Verify it is released, for each level and bulk allocation type, including
+ * metadata that is bigger than the first aggregation buffer. */
+static void test_key_meta_no_leak(void **state) {
+    UNUSED(state);
+    const char *rdbFile = TMP_FOLDER("key_meta_no_leak.rdb");
+    const int numKeys = 3;
+    /* fits first buffer, exceeds the first one of RDB_BULK_ALLOC_EXTERN, exceeds any */
+    const size_t metaLens[] = { 8, 2000, 40000 };
+    RdbHandlersRawCallbacks rawCb;
+    RdbHandlersStructCallbacks structCb;
+    RdbHandlersDataCallbacks dataCb;
+    RdbStatus status;
+
+    memset(&rawCb, 0, sizeof(rawCb));
+    memset(&structCb, 0, sizeof(structCb));
+    memset(&dataCb, 0, sizeof(dataCb));
+    rawCb.handleNewKey = structCb.handleNewKey = dataCb.handleNewKey = countKeysWithMeta;
+
+    for (size_t i = 0; i < sizeof(metaLens) / sizeof(metaLens[0]); ++i) {
+        writeRdbWithKeyMeta(rdbFile, numKeys, metaLens[i]);
+
+        for (int bulkAllocType = 0; bulkAllocType < RDB_BULK_ALLOC_MAX; ++bulkAllocType) {
+            for (int level = 0; level < RDB_LEVEL_MAX; ++level) {
+                int keysWithMeta = 0;
+                memset(counters, 0, sizeof(counters));
+
+                RdbMemAlloc mem = {myMalloc, myRealloc, myFree,
+                                   bulkAllocType,
+                                   { myMallocBulk, myCloneBulk, myFreeBulk }
+                };
+
+                RdbParser *parser = RDB_createParserRdb(&mem);
+                RDB_setLogLevel(parser, RDB_LOG_ERR);
+                assert_non_null(RDBX_createReaderFile(parser, rdbFile));
+                if (level == RDB_LEVEL_RAW)
+                    assert_non_null(RDB_createHandlersRaw(parser, &rawCb, &keysWithMeta, NULL));
+                else if (level == RDB_LEVEL_STRUCT)
+                    assert_non_null(RDB_createHandlersStruct(parser, &structCb, &keysWithMeta, NULL));
+                else
+                    assert_non_null(RDB_createHandlersData(parser, &dataCb, &keysWithMeta, NULL));
+
+                while ((status = RDB_parse(parser)) == RDB_STATUS_WAIT_MORE_DATA);
+                assert_int_equal(status, RDB_STATUS_OK);
+                RDB_deleteParser(parser);
+
+                assert_int_equal(keysWithMeta, numKeys);
+                /* Whatever got allocated, by the app's bulk allocator or by the parser, is released */
+                assert_int_equal(counters[CNT_MALLOC_BULK] + counters[CNT_CLONE_BULK], counters[CNT_FREE_BULK]);
+                assert_int_equal(counters[CNT_MALLOC_WRAPPER], counters[CNT_FREE_WRAPPER]);
+            }
+        }
+    }
+}
+
 /* Allocators that fail on big requests, as a real one does once the size is
  * beyond the available memory. Keeps the test independent of overcommit */
 #define TEST_ALLOC_LIMIT (1024*1024)
@@ -267,6 +353,7 @@ static void test_max_raw_size_exact(void **state) {
 int group_mem_management(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_extern_alloc),
+        cmocka_unit_test(test_key_meta_no_leak),
         cmocka_unit_test(test_string_len_alloc_failure),
         cmocka_unit_test(test_raw_small_alloc_failure),
         cmocka_unit_test(test_max_raw_size_exact),
