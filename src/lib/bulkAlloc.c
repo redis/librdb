@@ -81,6 +81,7 @@ _LIBRDB_API  RdbBulkCopy RDB_bulkCopyClone(RdbParser *p, RdbBulkCopy b, size_t l
 
         case RDB_BULK_ALLOC_EXTERN:
         case RDB_BULK_ALLOC_EXTERN_OPT:
+            if (unlikely(len > BULK_MAX_LEN)) return NULL;
             return (RdbBulkCopy) p->mem.appBulk.clone( (void *) b, len + 1 /* add termination */ );
 
         default:
@@ -128,6 +129,11 @@ static void bulkPoolAllocNew(RdbParser *p, size_t len, BulkType type, char *refB
     size_t lenIncStringTerm = len + 1;
     binfo->len = len;
     binfo->written = 0;
+    binfo->ref = NULL;
+
+    /* `len` might come as is from the RDB file. Refuse it before it overflows */
+    if (unlikely(len > BULK_MAX_LEN))
+        goto alloc_failed;
 
     switch(type) {
         case BULK_TYPE_STACK:
@@ -159,8 +165,18 @@ static void bulkPoolAllocNew(RdbParser *p, size_t len, BulkType type, char *refB
                             "bulkPoolAllocNew() received invalid allocation type request: %d", type);
             assert(0);
     }
+
+    if (unlikely(binfo->ref == NULL))
+        goto alloc_failed;
+
     /* add string termination */
     ((unsigned char *) binfo->ref)[len] = '\0';
+    return;
+
+alloc_failed:
+    /* Nothing to release. Mark as REF so flush and free will skip it */
+    binfo->ref = NULL;
+    binfo->bulkType = BULK_TYPE_REF;
 }
 
 /* Allocate memory, either new buffer or retrieve from queue. If requested to allocate
@@ -181,7 +197,7 @@ BulkInfo *bulkPoolAlloc(RdbParser *p, size_t len, AllocTypeRq typeRq, char *refB
 
         /* if requested ref another memory but forced to allocate a new buffer since configured
          * RDB_BULK_ALLOC_EXTERN, then copy referenced data to the new allocated buffer */
-        if ((typeRq == RQ_ALLOC_APP_BULK_REF) && (type != BULK_TYPE_REF))
+        if ((typeRq == RQ_ALLOC_APP_BULK_REF) && (type != BULK_TYPE_REF) && (binfo->ref))
             memcpy(binfo->ref, refBuf, len);
 
     } else {
@@ -247,6 +263,9 @@ void bulkPoolPrintDbg(RdbParser *p) {
 
 RdbBulkCopy bulkClone(RdbParser *p, BulkInfo *binfo) {
     size_t lenIncNewline = binfo->len + 1;
+
+    if (unlikely(binfo->ref == NULL)) return NULL; /* failed allocation */
+
     switch(binfo->bulkType) {
         case BULK_TYPE_HEAP: {
             /* if buffer allocated on heap, just incref counter */
@@ -266,12 +285,12 @@ RdbBulkCopy bulkClone(RdbParser *p, BulkInfo *binfo) {
                 case RDB_BULK_ALLOC_STACK:
                 case RDB_BULK_ALLOC_HEAP:
                     bulkcopy = bulkHeapAlloc(p, lenIncNewline);
-                    return memcpy(bulkcopy, binfo->ref, lenIncNewline);
+                    return bulkcopy ? memcpy(bulkcopy, binfo->ref, lenIncNewline) : NULL;
 
                 case RDB_BULK_ALLOC_EXTERN:
                 case RDB_BULK_ALLOC_EXTERN_OPT:
                     bulkcopy = p->mem.appBulk.alloc(lenIncNewline);
-                    return memcpy(bulkcopy, binfo->ref, lenIncNewline);
+                    return bulkcopy ? memcpy(bulkcopy, binfo->ref, lenIncNewline) : NULL;
 
                 default:
                     RDB_reportError(p, RDB_ERR_INVALID_BULK_ALLOC_TYPE,
@@ -405,6 +424,7 @@ static inline void bulkStackFlush(BulkStack *stack) {
 static inline RdbBulk bulkHeapAlloc(RdbParser *p, size_t size) {
 
     BulkHeapHdr *header = (BulkHeapHdr *)RDB_alloc(p, sizeof(BulkHeapHdr) + size);
+    if (unlikely(header == NULL)) return NULL;
     header->magic = BULK_MAGIC;
     header->refcount = 1;
     return (RdbBulk) (header + 1);
@@ -478,7 +498,7 @@ void bulkUnmanagedAlloc(RdbParser *p, size_t len, AllocUnmngTypeRq rq, char *ref
 
     /* if requested ref another memory but forced to allocate a new buffer since configured
      * RDB_BULK_ALLOC_EXTERN, then copy referenced data to the new allocated buffer */
-    if ((rq == UNMNG_RQ_ALLOC_APP_BULK_REF) && (type != BULK_TYPE_REF))
+    if ((rq == UNMNG_RQ_ALLOC_APP_BULK_REF) && (type != BULK_TYPE_REF) && (bi->ref))
         memcpy(bi->ref, refBuf, len);
 }
 
