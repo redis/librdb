@@ -1,13 +1,24 @@
-## [Unreleased]
+## [3.0.1] - 2026-12-29
 
 ### Bug Fixes
+- **Out-of-bounds write on oversized string lengths**: a malformed file could
+  declare a string length that wraps the size arithmetic of the bulk allocators
+  or of the raw aggregation buffer, so that a small buffer was written past its
+  end, and a failed allocation was dereferenced. Such files now fail with
+  `RDB_ERR_FAIL_ALLOC`, `RDB_ERR_MAX_RAW_LEN_EXCEEDED_FOR_KEY` or
+  `RDB_ERR_STRING_INVALID_LZF_COMPRESSED`. A raw stream consumer PEL could also
+  end beyond the aggregation buffer, even for a valid stream. (#116)
+- **Memory leak of key metadata at STRUCT and DATA levels**: metadata of a key
+  that isn't handled at RAW level was dropped without releasing its buffers.
+  With `RDB_BULK_ALLOC_EXTERN` every key with metadata leaked, otherwise only
+  metadata larger than 32 KB. (#118)
 - **Crash on a corrupt sorted set of an odd number of items**: a listpack or
   ziplist encoded sorted set is saved as `[member][score]` pairs. One whose last
   member has no score passed the integrity check, and parsing it at DATA level
   read a score that isn't there: an assertion failure for a listpack, a
   segmentation fault for a ziplist. Such a key now fails at STRUCT and DATA levels
   with `RDB_ERR_ZSET_LP_INTEG_CHECK` or `RDB_ERR_ZSET_ZL_INTEG_CHECK`, the way a
-  hash of an uneven number of items already does.
+  hash of an uneven number of items already does. (#117)
 
 ## [3.0.0] - 2026-12-01
 
